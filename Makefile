@@ -73,7 +73,7 @@ fmt:                      ## gofmt the Go source
 ## ---- docker / deploy ----
 
 image:                    ## build the Docker image
-	DOCKER_BUILDKIT=1 docker build --allow=network.host --network=host --build-arg VERSION=$(VERSION) -t $(IMAGE) -f Dockerfile .
+	DOCKER_BUILDKIT=1 docker build --allow=network.host --network=host --build-arg VERSION=$(VERSION) -t $(IMAGE_NAME):latest -t $(IMAGE) -f Dockerfile .
 
 docker: image
 	@echo "image ready: $(IMAGE)"

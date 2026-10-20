@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
+# Go builder base. Pinned to an image that is available in this environment so
+# rebuilds don't stall pulling a base layer over the throttled registry.
+ARG GO_IMAGE=golang:1.27-alpine
 # ---- build backend ----
-FROM golang:1.26-alpine AS backend
+FROM ${GO_IMAGE} AS backend
 ARG VERSION=dev
 # Use a reachable Go module proxy (default proxy.golang.org is flaky here).
 ARG GOPROXY=https://goproxy.cn,direct

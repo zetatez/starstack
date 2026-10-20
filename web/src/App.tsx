@@ -5,6 +5,12 @@ import { api, setTokens, clearTokens, getAccess, getRefresh, thumbSrc, bumpThumb
 
 type Scope = 'me' | 'share';
 type Tab = 'files' | 'trash' | 'share' | 'admin';
+type UiState = { tab?: Tab; scope?: Scope; cwd?: string };
+
+/** Read the persisted navigation state for a user (tab / scope / directory). */
+function readUi(id: number): UiState {
+  try { return JSON.parse(localStorage.getItem(`ss_ui_${id}`) || '{}') as UiState; } catch { return {}; }
+}
 
 interface Session { access_token: string; refresh_token: string; user: UserInfo; }
 interface Item extends Entry { full: string; }
@@ -78,9 +84,13 @@ function Login({ onLogin }: { onLogin: (s: Session) => void }) {
 }
 
 function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
-  const [tab, setTab] = useState<Tab>('files');
-  const [scope, setScope] = useState<Scope>('me');
-  const [cwd, setCwd] = useState('/');
+  const uiKey = `ss_ui_${user.id}`;
+  const uiRef = useRef<UiState | null>(null);
+  if (uiRef.current === null) uiRef.current = readUi(user.id);
+  const savedUi = uiRef.current;
+  const [tab, setTab] = useState<Tab>(() => (savedUi.tab === 'admin' && !user.is_admin ? 'files' : (savedUi.tab ?? 'files')));
+  const [scope, setScope] = useState<Scope>(() => (savedUi.scope === 'share' ? 'share' : 'me'));
+  const [cwd, setCwd] = useState<string>(() => (typeof savedUi.cwd === 'string' ? savedUi.cwd : '/'));
   const [items, setItems] = useState<Item[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -121,6 +131,11 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
   }, []);
 
   useEffect(() => { if (tab === 'files') void load(scope, cwd); }, [scope, cwd, tab, load]);
+
+  // Persist navigation so a page refresh stays on the same tab and directory.
+  useEffect(() => {
+    try { localStorage.setItem(uiKey, JSON.stringify({ tab, scope, cwd })); } catch { /* ignore */ }
+  }, [uiKey, tab, scope, cwd]);
 
   const go = (dir: string) => { setCwd(dir); setSel(new Set()); setMenu(null); setViewManual(false); };
   const refresh = () => void load(scope, cwd);
