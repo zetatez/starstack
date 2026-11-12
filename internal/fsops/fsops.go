@@ -3,6 +3,7 @@
 package fsops
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -204,7 +205,8 @@ func (m *Manager) Copy(virtual, newParent string) error {
 	}
 	dst := filepath.Join(absParent, filepath.Base(abs))
 	if _, err := os.Stat(dst); err == nil {
-		return fmt.Errorf("%w: destination exists", ErrExist)
+		// "Keep both": never clobber an existing item on copy.
+		dst = filepath.Join(absParent, UniqueName(absParent, filepath.Base(abs)))
 	}
 	return copyRecursive(abs, dst)
 }
@@ -248,6 +250,55 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// UniqueName returns a non-colliding name inside dir using the familiar
+// "name (1).ext" suffix (the same "keep both" convention Nextcloud uses).
+func UniqueName(dir, name string) string {
+	name = filepath.Base(name)
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	// Dotfiles like ".env" have no real extension; keep the leading dot.
+	if base == "" {
+		base, ext = name, ""
+	}
+	for i := 1; i < 10000; i++ {
+		cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if _, err := os.Stat(filepath.Join(dir, cand)); errors.Is(err, fs.ErrNotExist) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s (%d)%s", base, time.Now().UnixNano(), ext)
+}
+
+// CreateUnique atomically reserves a new file in dir, appending a "(n)" suffix
+// when the requested name is taken. Callers can stream straight to the returned
+// file, so uploads never silently overwrite existing data.
+func CreateUnique(dir, name string) (*os.File, string, error) {
+	name = filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
+		name = "upload"
+	}
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	// Dotfiles like ".env" have no real extension; keep the leading dot.
+	if base == "" {
+		base, ext = name, ""
+	}
+	for i := 0; i < 10000; i++ {
+		cand := name
+		if i > 0 {
+			cand = fmt.Sprintf("%s (%d)%s", base, i, ext)
+		}
+		f, err := os.OpenFile(filepath.Join(dir, cand), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, cand, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("%w: could not find a free name", ErrExist)
 }
 
 // Delete removes a file, or a directory recursively (for trash, the caller

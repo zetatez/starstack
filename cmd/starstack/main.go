@@ -45,19 +45,19 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	defer st.Close()
 
 	// Background housekeeping.
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			_ = st.PruneSessions()
-			_ = st.PruneShares()
-		}
-	}()
-
 	svc, err := api.New(cfg, st, log)
 	if err != nil {
 		return err
 	}
+	svc.Housekeep()
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			svc.Housekeep()
+		}
+	}()
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           svc.Routes(),

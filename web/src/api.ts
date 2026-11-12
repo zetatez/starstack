@@ -115,6 +115,34 @@ export interface UserRow {
   disabled: boolean;
 }
 
+/** A recursive-search hit, with its full virtual path. */
+export interface SearchHit extends Entry {
+  path: string;
+}
+
+/** Metadata for a public (no-login) share page. */
+export interface PublicMeta {
+  token: string;
+  name: string;
+  is_dir: boolean;
+  password_required: boolean;
+  allow_down: boolean;
+  expires_at: string;
+  max_uses: number;
+  used: number;
+}
+
+export interface PublicEntry extends Entry {
+  path: string;
+}
+
+export interface UploadResult {
+  name: string;
+  original: string;
+  size: number;
+  renamed: boolean;
+}
+
 /** Attempt to refresh the access token using the stored refresh token. */
 export async function tryRefresh(): Promise<boolean> {
   if (!refreshToken) return false;
@@ -133,6 +161,9 @@ export const api = {
 
   list: (scope: string, path: string) =>
     request<{ entries: Entry[] }>(`GET`, `/api/fs/list?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(path)}`),
+  search: (scope: string, path: string, q: string) =>
+    request<{ query: string; results: SearchHit[]; truncated: boolean }>(
+      'GET', `/api/fs/search?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}`),
   mkdir: (scope: string, path: string) =>
     request('POST', `/api/fs/mkdir?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(path)}`),
   rename: (scope: string, path: string, newName: string) =>
@@ -186,13 +217,6 @@ export const api = {
     delete: (id: number) => request('DELETE', `/api/users/${id}`),
   },
   me: () => request<UserRow>('GET', '/api/me'),
-  upload: async (scope: string, dir: string, files: File[]) => {
-    const fd = new FormData();
-    for (const f of files) fd.append('files', f);
-    fd.append('dir', dir);
-    return request<{ uploaded: { name: string; ok?: boolean; size?: number; error?: string }[] }>(
-      'POST', `/api/fs/upload?scope=${encodeURIComponent(scope)}`, fd);
-  },
   downloadURL: (scope: string, path: string) =>
     `${baseURL()}/api/fs/download?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(path)}`,
 
@@ -208,4 +232,74 @@ export const api = {
     if (!res.ok) { let m = res.statusText; try { m = (await res.json()).error ?? m; } catch { /* ignore */ } throw new Error(m); }
     return saveBlob(await res.blob(), name);
   },
+
+  /** Anonymous public-share endpoints (no login; guarded by token + password). */
+  public: {
+    meta: (token: string) =>
+      request<PublicMeta>('GET', `/api/public/${encodeURIComponent(token)}`),
+    list: (token: string, path: string, pw: string) =>
+      request<{ path: string; entries: PublicEntry[]; allow_down: boolean }>(
+        'GET',
+        `/api/public/${encodeURIComponent(token)}/list?path=${encodeURIComponent(path)}${pw ? `&pw=${encodeURIComponent(pw)}` : ''}`),
+    check: (token: string, pw: string) =>
+      request<void>('GET', `/api/public/${encodeURIComponent(token)}/check?pw=${encodeURIComponent(pw)}`),
+    fileURL: (token: string, path: string, pw: string, inline = false) =>
+      `${baseURL()}/api/public/${encodeURIComponent(token)}/file?path=${encodeURIComponent(path)}${pw ? `&pw=${encodeURIComponent(pw)}` : ''}${inline ? '&inline=1' : ''}`,
+    thumbURL: (token: string, path: string, pw: string, size = 128) =>
+      `${baseURL()}/api/public/${encodeURIComponent(token)}/thumb?path=${encodeURIComponent(path)}&size=${size}${pw ? `&pw=${encodeURIComponent(pw)}` : ''}`,
+    zipURL: (token: string, path: string, pw: string) =>
+      `${baseURL()}/api/public/${encodeURIComponent(token)}/zip?path=${encodeURIComponent(path)}${pw ? `&pw=${encodeURIComponent(pw)}` : ''}`,
+  },
 };
+
+/**
+ * Upload a single file with progress reporting. Uploading one at a time keeps
+ * the multipart body small and lets each file succeed/fail independently.
+ */
+export function uploadOne(
+  scope: string,
+  dir: string,
+  file: File,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<UploadResult> {
+  return new Promise((resolve, reject) => {
+    const send = (retried: boolean) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${baseURL()}/api/fs/upload?scope=${encodeURIComponent(scope)}&dir=${encodeURIComponent(dir)}`);
+      if (accessToken) xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+      };
+      xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.onload = () => {
+        if (xhr.status === 401 && !retried) {
+          tryRefresh()
+            .then((ok) => { if (ok) send(true); else reject(new Error('Session expired')); })
+            .catch(() => reject(new Error('Session expired')));
+          return;
+        }
+        let body: { uploaded?: Array<{ name: string; original?: string; size?: number; renamed?: boolean; error?: string }>; error?: string } | null = null;
+        try { body = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(body?.error ?? xhr.statusText ?? 'Upload failed'));
+          return;
+        }
+        const up = body?.uploaded?.[0];
+        if (!up || up.error) {
+          reject(new Error(up?.error ?? 'Upload failed'));
+          return;
+        }
+        resolve({
+          name: up.name,
+          original: up.original ?? up.name,
+          size: up.size ?? file.size,
+          renamed: !!up.renamed,
+        });
+      };
+      const fd = new FormData();
+      fd.append('files', file, file.name);
+      xhr.send(fd);
+    };
+    send(false);
+  });
+}

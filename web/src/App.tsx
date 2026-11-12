@@ -1,11 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './app.css';
-import { api, setTokens, clearTokens, getAccess, getRefresh, thumbSrc, bumpThumbs,
-  type Entry, type UserInfo, type TrashItem, type Share, type UserRow } from './api';
+import { api, setTokens, clearTokens, getAccess, getRefresh, thumbSrc, bumpThumbs, uploadOne,
+  type Entry, type UserInfo, type TrashItem, type Share, type UserRow,
+  type SearchHit, type PublicMeta, type PublicEntry } from './api';
 
 type Scope = 'me' | 'share';
 type Tab = 'files' | 'trash' | 'share' | 'admin';
 type UiState = { tab?: Tab; scope?: Scope; cwd?: string };
+
+interface UploadItem {
+  id: number;
+  name: string;
+  loaded: number;
+  total: number;
+  status: 'uploading' | 'done' | 'error';
+  error?: string;
+  renamedTo?: string;
+}
 
 /** Read the persisted navigation state for a user (tab / scope / directory). */
 function readUi(id: number): UiState {
@@ -21,7 +32,19 @@ const PREVIEW_AUDIO = /\.(mp3|wav|ogg|m4a|flac)$/i;
 const PREVIEW_TEXT = /\.(txt|md|log|json|ya?ml|toml|ini|cfg|csv|xml|html?|js|ts|py|go|rs|jsx|tsx|c|cpp|h|sh|java|rb|php|sql)$/i;
 const PREVIEW_PDF = /\.pdf$/i;
 
+/** A share link is served at /s/<token>; everything else is the app. */
+function getShareToken(): string | null {
+  const m = /^\/s\/([A-Za-z0-9]+)\/?$/.exec(location.pathname);
+  return m ? m[1] : null;
+}
+
 export default function App() {
+  const token = getShareToken();
+  if (token) return <PublicShare token={token} />;
+  return <AuthedApp />;
+}
+
+function AuthedApp() {
   const [session, setSession] = useState<Session | null>(null);
   const [booted, setBooted] = useState(false);
 
@@ -104,6 +127,16 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
   const [menu, setMenu] = useState<{ x: number; y: number; target: Item } | null>(null);
   const [shareInfo, setShareInfo] = useState('');
 
+  // Recursive search, sorting and per-file upload progress.
+  const [q, setQ] = useState('');
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchErr, setSearchErr] = useState('');
+  const [searchTrunc, setSearchTrunc] = useState(false);
+  const [sort, setSort] = useState<{ key: 'name' | 'size' | 'mtime'; dir: 1 | -1 }>({ key: 'name', dir: 1 });
+  const [ups, setUps] = useState<UploadItem[]>([]);
+  const upId = useRef(0);
+
   // Viewport tracking for the virtualized grid.
   const bodyRef = useRef<HTMLDivElement>(null);
   const [vw, setVw] = useState({ top: 0, height: 600, width: 0 });
@@ -137,16 +170,47 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
     try { localStorage.setItem(uiKey, JSON.stringify({ tab, scope, cwd })); } catch { /* ignore */ }
   }, [uiKey, tab, scope, cwd]);
 
-  const go = (dir: string) => { setCwd(dir); setSel(new Set()); setMenu(null); setViewManual(false); };
+  // Debounced recursive search. Two characters minimum keeps it responsive.
+  useEffect(() => {
+    const query = q.trim();
+    if (query.length < 2) {
+      setHits([]); setSearching(false); setSearchErr(''); setSearchTrunc(false);
+      return;
+    }
+    setSearching(true); setSearchErr('');
+    const t = setTimeout(() => {
+      api.search(scope, cwd, query)
+        .then((r) => { setHits(r.results); setSearchTrunc(r.truncated); })
+        .catch((e) => setSearchErr((e as Error).message))
+        .finally(() => setSearching(false));
+    }, 280);
+    return () => clearTimeout(t);
+  }, [q, scope, cwd]);
+
+  const go = (dir: string) => { setCwd(dir); setSel(new Set()); setMenu(null); setViewManual(false); setQ(''); };
   const refresh = () => void load(scope, cwd);
 
   const doUpload = async (files: File[]) => {
-    if (!files.length) return; setError('');
-    try {
-      const res = await api.upload(scope, cwd, Array.from(files));
-      res.uploaded.forEach((r) => { if (!r.ok) setError(`Upload failed: ${r.name} ${r.error ?? ''}`); });
-      refresh();
-    } catch (ex) { setError((ex as Error).message); }
+    const list = Array.from(files);
+    if (!list.length) return;
+    setError('');
+    const batch = list.map((file) => ({ file, id: ++upId.current }));
+    setUps((prev) => [...prev, ...batch.map(({ file, id }) => ({
+      id, name: file.name, loaded: 0, total: file.size, status: 'uploading' as const,
+    }))]);
+    for (const { file, id } of batch) {
+      try {
+        const r = await uploadOne(scope, cwd, file, (loaded, total) => {
+          setUps((prev) => prev.map((u) => (u.id === id ? { ...u, loaded, total } : u)));
+        });
+        setUps((prev) => prev.map((u) => (u.id === id
+          ? { ...u, status: 'done', loaded: file.size, total: file.size, renamedTo: r.renamed ? r.name : undefined }
+          : u)));
+      } catch (e) {
+        setUps((prev) => prev.map((u) => (u.id === id ? { ...u, status: 'error', error: (e as Error).message } : u)));
+      }
+    }
+    refresh();
   };
 
   const mkdir = async () => {
@@ -162,7 +226,25 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
 
   const isImage = (n: string) => PREVIEW_IMAGE.test(n);
   const trail = cwd.split('/').filter(Boolean);
-  const visible = showHidden ? items : items.filter((it) => !it.name.startsWith('.'));
+  const visible = useMemo(
+    () => (showHidden ? items : items.filter((it) => !it.name.startsWith('.'))),
+    [items, showHidden],
+  );
+  // Dirs first, then the selected column/direction (Nextcloud-style sorting).
+  const sorted = useMemo(() => {
+    const arr = [...visible];
+    arr.sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      let r = 0;
+      if (sort.key === 'name') r = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      else if (sort.key === 'size') r = a.size - b.size;
+      else r = new Date(a.mtime).getTime() - new Date(b.mtime).getTime();
+      return r * sort.dir;
+    });
+    return arr;
+  }, [visible, sort]);
+  const toggleSort = (key: 'name' | 'size' | 'mtime') =>
+    setSort((s) => (s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
   // Auto view: mostly files with >=80% images -> grid, otherwise list.
   const files = items.filter((it) => !it.is_dir);
   const fileRatio = items.length ? files.length / items.length : 0;
@@ -241,7 +323,7 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
     if (action === 'share') {
       setError('');
       void api.share.create({ scope, path: target.full, allow_down: true })
-        .then(({ token }) => setShareInfo(`${location.origin}/api/share/${token}/list`))
+        .then(({ token }) => setShareInfo(`${location.origin}/s/${token}`))
         .catch((e) => setError((e as Error).message));
       return;
     }
@@ -329,6 +411,9 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
                 <button className="ghost ico" title="Refresh" onClick={refresh}>↻</button>
                 <input ref={fileRef} type="file" multiple hidden
                   onChange={(e) => { if (e.target.files) void doUpload(Array.from(e.target.files)); e.target.value = ''; }} />
+                <input className="searchbox" type="search" value={q} placeholder="Search this folder…"
+                  title="Search this folder and its subfolders"
+                  onChange={(e) => setQ(e.target.value)} />
                 <div className="spacer" />
                 <button className={`ghost toggle${showHidden ? ' on' : ''}`} title="Show/hide dotfiles"
                   onClick={() => setShowHidden((v) => !v)}>
@@ -376,15 +461,21 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
             onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
             onDragLeave={() => setDrag(false)}
             onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files) void doUpload(Array.from(e.dataTransfer.files)); }}>
-            {loading ? <p className="muted pad">Loading…</p> : visible.length === 0 ? <p className="muted pad">Empty folder — drag files here to upload{items.length ? ' (hidden files filtered, click "Hidden files" to show)' : ''}</p> : view === 'grid' ? <GridBulk
-              items={visible} nav={nav}
+            {q.trim().length >= 2 ? (
+              <SearchResults
+                query={q.trim()} hits={hits} loading={searching} error={searchErr} truncated={searchTrunc}
+                onOpen={(h) => { if (h.is_dir) go(h.path); else setPreview(hitToItem(h)); }}
+                onDownload={(h) => void api.downloadBlob(scope, h.path, h.name).catch(() => setError('Download failed'))}
+              />
+            ) : loading ? <p className="muted pad">Loading…</p> : visible.length === 0 ? <p className="muted pad">Empty folder — drag files here to upload{items.length ? ' (hidden files filtered, click "Hidden files" to show)' : ''}</p> : view === 'grid' ? <GridBulk
+              items={sorted} nav={nav}
               cols={gridCols} cardW={cardW}
               top={vw.top} height={vw.height}
               scope={scope} sel={sel} isImage={isImage}
               onToggle={toggleSel} onOpen={openItem} onMenu={openMenu} onNav={go} /> : (
               <ListBulk
-                items={visible} nav={nav} top={vw.top} height={vw.height}
-                scope={scope} sel={sel}
+                items={sorted} nav={nav} top={vw.top} height={vw.height}
+                scope={scope} sel={sel} sort={sort} onSort={toggleSort}
                 selectAll={allSel} onSelectAll={toggleAll}
                 onToggle={toggleSel} onOpen={openItem} onMenu={openMenu} onNav={go} />
             )}
@@ -426,6 +517,34 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
           );
         })()}
 
+      {ups.length > 0 && (
+        <div className="uploads" role="status" aria-live="polite">
+          <div className="uploads-head">
+            <span>Uploads ({ups.filter((u) => u.status !== 'uploading').length}/{ups.length} done)</span>
+            <button className="ghost sm" onClick={() => setUps((p) => p.filter((u) => u.status === 'uploading'))}>Clear finished</button>
+          </div>
+          <div className="uploads-body">
+            {ups.map((u) => (
+              <div key={u.id} className={`up-row ${u.status}`}>
+                <div className="up-line">
+                  <span className="up-name" title={u.name}>{u.name}</span>
+                  <span className="up-state">
+                    {u.status === 'error'
+                      ? (u.error ?? 'Failed')
+                      : u.status === 'done'
+                        ? (u.renamedTo ? `Saved as ${u.renamedTo}` : 'Done')
+                        : `${fmtSize(u.loaded)} / ${fmtSize(u.total)}`}
+                  </span>
+                </div>
+                <div className="up-bar">
+                  <span style={{ width: `${u.total ? Math.round((u.loaded / u.total) * 100) : 0}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {preview && <PreviewModal item={preview} scope={scope} onClose={() => setPreview(null)} />}
     </div>
   );
@@ -438,11 +557,14 @@ const ROW_LIST = 41;
 function ListBulk(props: {
   items: Item[]; nav: { key: string; label: string; title: string; go: string }[];
   top: number; height: number; scope: Scope; sel: Set<string>;
+  sort: { key: 'name' | 'size' | 'mtime'; dir: 1 | -1 };
+  onSort: (key: 'name' | 'size' | 'mtime') => void;
   selectAll: boolean; onSelectAll: () => void;
   onToggle: (full: string) => void; onOpen: (it: Item) => void;
   onMenu: (e: React.MouseEvent, it: Item) => void; onNav: (dir: string) => void;
 }) {
-  const { items, nav, top, height, sel, selectAll, onSelectAll, onToggle, onOpen, onMenu, onNav } = props;
+  const { items, nav, top, height, sel, sort, onSort, selectAll, onSelectAll, onToggle, onOpen, onMenu, onNav } = props;
+  const mark = (k: 'name' | 'size' | 'mtime') => (sort.key === k ? (sort.dir === 1 ? ' ▲' : ' ▼') : '');
   const total = nav.length + items.length;
   const startIdx = Math.max(0, Math.floor((top - ROW_LIST) / ROW_LIST));
   const endIdx = Math.min(total, Math.ceil((top + height + ROW_LIST) / ROW_LIST));
@@ -453,7 +575,9 @@ function ListBulk(props: {
     <div className="vlist">
       <div className="vlist-head">
         <div className="vchk" onClick={() => onSelectAll()}><input type="checkbox" title="Select/deselect all" checked={selectAll} onChange={onSelectAll} /></div>
-        <div className="vname">Name</div><div className="vsize">Size</div><div className="vtime">Modified</div>
+        <div className="vname"><button className="sort-btn" onClick={() => onSort('name')}>Name{mark('name')}</button></div>
+        <div className="vsize"><button className="sort-btn" onClick={() => onSort('size')}>Size{mark('size')}</button></div>
+        <div className="vtime"><button className="sort-btn" onClick={() => onSort('mtime')}>Modified{mark('mtime')}</button></div>
       </div>
       <div className="vlist-window" style={{ height: total * ROW_LIST + 6 }}>
         {rows.map((i) => {
@@ -543,6 +667,51 @@ function GridBulk(props: {
   );
 }
 
+function hitToItem(h: SearchHit): Item {
+  return { name: h.name, is_dir: h.is_dir, size: h.size, mtime: h.mtime, full: h.path };
+}
+
+function parentOf(p: string): string {
+  const parts = p.split('/').filter(Boolean);
+  parts.pop();
+  return '/' + parts.join('/');
+}
+
+/** Recursive search results for the current space/directory. */
+function SearchResults({ query, hits, loading, error, truncated, onOpen, onDownload }: {
+  query: string; hits: SearchHit[]; loading: boolean; error: string; truncated: boolean;
+  onOpen: (h: SearchHit) => void; onDownload: (h: SearchHit) => void;
+}) {
+  return (
+    <div className="search-results">
+      <div className="search-head">
+        {loading ? 'Searching…' : `${hits.length} result${hits.length === 1 ? '' : 's'} for “${query}”`}
+        {truncated && <span className="muted"> — showing the first results only</span>}
+      </div>
+      {error && <div className="banner err">{error}</div>}
+      {!loading && !error && hits.length === 0 && <p className="muted pad">No matching files or folders.</p>}
+      {hits.length > 0 && (
+        <table className="list">
+          <tbody>
+            {hits.map((h) => (
+              <tr key={h.path}>
+                <td className="namecell" style={{ width: '45%' }}>
+                  <button className="link" onClick={() => onOpen(h)}>{h.is_dir ? '📁' : '📄'} {h.name}</button>
+                </td>
+                <td className="muted" title={h.path}>{parentOf(h.path)}</td>
+                <td>{h.is_dir ? '—' : fmtSize(h.size)}</td>
+                <td className="actions">
+                  {!h.is_dir && <button className="ghost sm" onClick={() => onDownload(h)}>Download</button>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 function TrashPage() {
   const [list, setList] = useState<TrashItem[]>([]);
   const [err, setErr] = useState('');
@@ -594,7 +763,7 @@ function SharesPage() {
   useEffect(() => { void reload(); }, [reload]);
 
   const copyLink = async (token: string) => {
-    const link = `${location.origin}/api/share/${token}/list`;
+    const link = `${location.origin}/s/${token}`;
     try { await navigator.clipboard?.writeText(link); setErr(''); }
     catch { setErr('Copy failed'); }
   };
@@ -617,7 +786,7 @@ function SharesPage() {
                 const et = s.expires_at ? new Date(s.expires_at).getTime() : 0;
                 const never = !et || et <= 0 || new Date(s.expires_at).getUTCFullYear() < 2000;
                 const expired = !never && et < Date.now();
-                const link = `${location.origin}/api/share/${s.token}/list`;
+                const link = `${location.origin}/s/${s.token}`;
                 return (
                   <tr key={s.token}>
                     <td>{scopeName(s.scope)}</td>
@@ -704,6 +873,184 @@ function PreviewModal({ item, scope, onClose }: { item: Item; scope: Scope; onCl
             : PREVIEW_PDF.test(item.name) ? <iframe className="preview-iframe" src={raw} title={item.name} />
             : PREVIEW_TEXT.test(item.name) ? <pre className="preview-text">{text ?? 'Loading…'}</pre>
             : <p className="muted pad">This file cannot be previewed — please download it to view.</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Public, no-login share page rendered at /s/<token>. */
+function PublicShare({ token }: { token: string }) {
+  const [meta, setMeta] = useState<PublicMeta | null>(null);
+  const [pw, setPw] = useState('');
+  const [unlocked, setUnlocked] = useState(false);
+  const [path, setPath] = useState('/');
+  const [entries, setEntries] = useState<PublicEntry[]>([]);
+  const [allowDown, setAllowDown] = useState(true);
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    api.public.meta(token)
+      .then((m) => setMeta(m))
+      .catch((e) => setErr((e as Error).message))
+      .finally(() => setLoading(false));
+  }, [token]);
+
+  const load = useCallback(async (rel: string, password: string): Promise<boolean> => {
+    setLoading(true); setErr('');
+    try {
+      const r = await api.public.list(token, rel, password);
+      setEntries(r.entries); setAllowDown(r.allow_down); setPath(r.path);
+      return true;
+    } catch (e) {
+      setErr((e as Error).message);
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!meta) return;
+    setAllowDown(meta.allow_down);
+    if (meta.password_required) return;
+    if (!meta.is_dir) {
+      setUnlocked(true);
+      return;
+    }
+    void load('/', '').then((ok) => { if (ok) setUnlocked(true); });
+  }, [meta, load]);
+
+  const submitPw = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    try {
+      await api.public.check(token, pw);
+      setUnlocked(true);
+      setAllowDown(meta?.allow_down ?? true);
+      if (meta?.is_dir) await load('/', pw);
+    } catch (ex) {
+      setErr((ex as Error).message);
+    }
+  };
+  const go = (rel: string) => { setPath(rel); void load(rel, pw); };
+
+  const isImage = (n: string) => PREVIEW_IMAGE.test(n);
+  const trail = path.split('/').filter(Boolean);
+  const parent = path === '/' ? null : '/' + trail.slice(0, -1).join('/');
+
+  if (loading && !meta) {
+    return <div className="login-wrap"><p className="muted">Loading…</p></div>;
+  }
+  if (!meta) {
+    return (
+      <div className="login-wrap">
+        <div className="card login">
+          <h1>StarStack</h1>
+          <p className="err">{err || 'This share link is invalid or has expired.'}</p>
+          <a className="link" href="/">Go to StarStack</a>
+        </div>
+      </div>
+    );
+  }
+  if (meta.password_required && !unlocked) {
+    return (
+      <div className="login-wrap">
+        <form className="card login" onSubmit={submitPw}>
+          <h1>🔒 {meta.name}</h1>
+          <p className="muted">This share is password protected.</p>
+          <input value={pw} onChange={(e) => setPw(e.target.value)} placeholder="Password" type="password" autoFocus />
+          {err && <p className="err">{err}</p>}
+          <button disabled={!pw}>Unlock</button>
+        </form>
+      </div>
+    );
+  }
+
+  // A single shared file: offer inline preview + download.
+  if (!meta.is_dir) {
+    return (
+      <div className="sheet">
+        <header className="topbar">
+          <div className="brand">StarStack</div>
+          <span className="muted">Shared by link</span>
+          <div className="spacer" />
+          <span className="muted">{meta.name}</span>
+        </header>
+        <div className="tab-page">
+          <div className="toolbar">
+            <span className="batch-count">{meta.name}</span>
+            <div className="spacer" />
+            {allowDown && <a className="ghost" href={api.public.fileURL(token, '/', pw)}>Download</a>}
+            <a className="ghost" href={api.public.fileURL(token, '/', pw, true)} target="_blank" rel="noreferrer">Open</a>
+          </div>
+          {err && <div className="banner err">{err}</div>}
+          <div className="body">
+            {isImage(meta.name)
+              ? <img className="preview-img" style={{ padding: 24 }} src={api.public.fileURL(token, '/', pw, true)} alt={meta.name} />
+              : <p className="muted pad">Use “Open” or “Download” to access this file.</p>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="sheet">
+      <header className="topbar">
+        <div className="brand">StarStack</div>
+        <span className="muted">Shared folder</span>
+        <div className="spacer" />
+        <span className="muted">{meta.name}</span>
+      </header>
+      <div className="tab-page">
+        <div className="toolbar">
+          <span className="batch-count">{meta.name}</span>
+          {parent && <button className="ghost" onClick={() => go(parent)}>← Up</button>}
+          <div className="spacer" />
+          {allowDown && <a className="ghost" href={api.public.zipURL(token, path, pw)}>Download all</a>}
+        </div>
+        <div className="pathbar">
+          <button className="link" onClick={() => go('/')}>{meta.name}</button>
+          {trail.map((seg, i) => (
+            <span key={i}>
+              <span className="sep">/</span>
+              <button className="link" onClick={() => go('/' + trail.slice(0, i + 1).join('/'))}>{seg}</button>
+            </span>
+          ))}
+        </div>
+        {err && <div className="banner err">{err}</div>}
+        <div className="body">
+          {loading ? <p className="muted pad">Loading…</p>
+            : entries.length === 0 ? <p className="muted pad">This folder is empty.</p>
+              : (
+                <table className="list pub-list">
+                  <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+                  <tbody>
+                    {entries.map((e) => (
+                      <tr key={e.path}>
+                        <td className="namecell">
+                          {e.is_dir
+                            ? <button className="link" onClick={() => go(e.path)}>📁 {e.name}</button>
+                            : <a className="link" href={api.public.fileURL(token, e.path, pw, true)} target="_blank" rel="noreferrer">
+                                {isImage(e.name)
+                                  ? <img className="pub-thumb" loading="lazy" src={api.public.thumbURL(token, e.path, pw)} alt="" />
+                                  : '📄'} {e.name}
+                              </a>}
+                        </td>
+                        <td>{e.is_dir ? '—' : fmtSize(e.size)}</td>
+                        <td>{new Date(e.mtime).toLocaleString()}</td>
+                        <td className="actions">
+                          {!e.is_dir && allowDown && (
+                            <a className="ghost sm" href={api.public.fileURL(token, e.path, pw)}>Download</a>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
         </div>
       </div>
     </div>

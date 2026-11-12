@@ -4,9 +4,11 @@ package auth
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -43,6 +45,18 @@ func HashPassword(password string) (string, error) {
 
 func ComparePassword(hash, password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
+// VerifyPassword checks a plaintext secret against a stored value. New values
+// are bcrypt hashes; legacy plaintext values (old share links) still work.
+func VerifyPassword(stored, plain string) bool {
+	if stored == "" {
+		return true
+	}
+	if strings.HasPrefix(stored, "$2") {
+		return ComparePassword(stored, plain)
+	}
+	return subtle.ConstantTimeCompare([]byte(stored), []byte(plain)) == 1
 }
 
 // Login validates credentials and returns an access token + refresh token.

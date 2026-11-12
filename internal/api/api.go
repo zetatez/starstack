@@ -4,7 +4,7 @@ package api
 import (
 	"archive/zip"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +15,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -90,6 +91,14 @@ func (s *Server) Routes() http.Handler {
 		r.Get("/preview/thumb", s.handleThumb)
 		r.Get("/preview/raw", s.handlePreviewRaw)
 
+		// Public share pages: no login, guarded by the share token (+ password).
+		r.Get("/public/{token}", s.handlePublicMeta)
+		r.Get("/public/{token}/check", s.handlePublicCheck)
+		r.Get("/public/{token}/list", s.handlePublicList)
+		r.Get("/public/{token}/file", s.handlePublicFile)
+		r.Get("/public/{token}/thumb", s.handlePublicThumb)
+		r.Get("/public/{token}/zip", s.handlePublicZip)
+
 		// Authenticated
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
@@ -103,6 +112,7 @@ func (s *Server) Routes() http.Handler {
 			r.Get("/me", s.handleMe)
 
 			r.Get("/fs/list", s.handleList)
+			r.Get("/fs/search", s.handleSearch)
 			r.Post("/fs/mkdir", s.handleMkdir)
 			r.Post("/fs/rename", s.handleRename)
 			r.Post("/fs/move", s.handleMove)
@@ -129,6 +139,16 @@ func (s *Server) Routes() http.Handler {
 	})
 
 	return r
+}
+
+// Housekeep prunes expired sessions/shares and enforces trash retention. It is
+// safe to call from a background loop and at startup.
+func (s *Server) Housekeep() {
+	_ = s.store.PruneSessions()
+	_ = s.store.PruneShares()
+	if n, err := s.trash.PruneExpired(s.cfg.TrashRetentionDays); err == nil && n > 0 {
+		s.log.Info("trash auto-purged", "count", n, "retention_days", s.cfg.TrashRetentionDays)
+	}
 }
 
 func cors(next http.Handler) http.Handler {
@@ -483,6 +503,94 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": virtual, "entries": entries})
 }
 
+// SearchHit is a file entry found by a recursive search, including its full
+// virtual path so the UI can navigate straight to it.
+type SearchHit struct {
+	fsops.Entry
+	Path string `json:"path"`
+}
+
+// handleSearch walks a subtree and returns entries whose name contains the
+// query (case-insensitive). Results and visited nodes are bounded so a huge
+// tree cannot stall the server.
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	if scope == "" {
+		scope = "me"
+	}
+	root := r.URL.Query().Get("path")
+	if root == "" {
+		root = "/"
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if query == "" {
+		writeErr(w, http.StatusBadRequest, "query required")
+		return
+	}
+	mgr, err := s.mgrFor(scope)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	base, err := mgr.Resolve(root)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	if fi, err := os.Stat(base); err != nil || !fi.IsDir() {
+		writeErr(w, http.StatusNotFound, "path not found")
+		return
+	}
+
+	const maxResults, maxVisited = 200, 20000
+	needle := strings.ToLower(query)
+	results := make([]SearchHit, 0, 32)
+	visited := 0
+	truncated := false
+	ctx := r.Context()
+
+	_ = filepath.WalkDir(base, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil // skip unreadable entries
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		visited++
+		if visited > maxVisited {
+			truncated = true
+			return fs.SkipAll
+		}
+		if p == base {
+			return nil
+		}
+		if !strings.Contains(strings.ToLower(d.Name()), needle) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(mgr.Root, p)
+		if err != nil {
+			return nil
+		}
+		results = append(results, SearchHit{
+			Entry: fsops.Entry{Name: d.Name(), IsDir: d.IsDir(), Size: info.Size(), ModTime: info.ModTime()},
+			Path:  "/" + filepath.ToSlash(rel),
+		})
+		if len(results) >= maxResults {
+			truncated = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"query": query, "results": results, "truncated": truncated,
+	})
+}
+
 func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	scope, virtual, _ := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
@@ -626,12 +734,14 @@ func (s *Server) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
 
 // handleUpload streams an uploaded file into the target directory.
 // Form fields: dir (destination virtual dir), scope; files under "files".
+// The multipart body is streamed straight to disk (no full-file buffering) and
+// an existing name is kept by adding a "(1)" suffix instead of overwriting.
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	scope := r.URL.Query().Get("scope")
 	if scope == "" {
 		scope = "me"
 	}
-	dir := r.FormValue("dir")
+	dir := r.URL.Query().Get("dir")
 	if dir == "" {
 		dir = "/"
 	}
@@ -649,34 +759,60 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	if err := r.ParseMultipartForm(s.cfg.MaxUploadMB * 1024 * 1024); err != nil {
-		writeErr(w, http.StatusBadRequest, "upload too large")
+
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadMB<<20)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid upload")
 		return
 	}
-	files := r.MultipartForm.File["files"]
+
 	result := []map[string]any{}
-	for _, fh := range files {
-		src, err := fh.Open()
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
-			result = append(result, map[string]any{"name": fh.Filename, "error": "open failed"})
+			writeErr(w, http.StatusBadRequest, "upload error")
+			return
+		}
+		name := part.FileName()
+		if name == "" {
+			// Older clients send the destination as a trailing form field.
+			if part.FormName() == "dir" {
+				b, _ := io.ReadAll(io.LimitReader(part, 4096))
+				if d := strings.TrimSpace(string(b)); d != "" {
+					if abs, rerr := mgr.Resolve(d); rerr == nil {
+						if fi, serr := os.Stat(abs); serr == nil && fi.IsDir() {
+							destDir = abs
+						}
+					}
+				}
+			}
+			part.Close()
 			continue
 		}
-		dstPath := filepath.Join(destDir, filepath.Base(fh.Filename))
-		dst, err := os.Create(dstPath)
+
+		orig := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+		dst, finalName, err := fsops.CreateUnique(destDir, orig)
 		if err != nil {
-			result = append(result, map[string]any{"name": fh.Filename, "error": "create failed"})
-			src.Close()
+			result = append(result, map[string]any{"name": orig, "error": "create failed"})
+			part.Close()
 			continue
 		}
-		n, werr := io.Copy(dst, src)
-		dst.Close()
-		src.Close()
-		if werr != nil {
-			_ = os.Remove(dstPath)
-			result = append(result, map[string]any{"name": fh.Filename, "error": "write failed"})
+		n, cerr := io.Copy(dst, part)
+		closeErr := dst.Close()
+		part.Close()
+		if cerr != nil || closeErr != nil {
+			_ = os.Remove(filepath.Join(destDir, finalName))
+			result = append(result, map[string]any{"name": orig, "error": "write failed"})
 			continue
 		}
-		result = append(result, map[string]any{"name": fh.Filename, "size": n, "ok": true})
+		result = append(result, map[string]any{
+			"name": finalName, "original": orig, "size": n, "ok": true,
+			"renamed": finalName != orig,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"uploaded": result})
 }
@@ -1020,19 +1156,30 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := mgr.Resolve(req.Path); err != nil {
+	sharePath := path.Clean("/" + strings.ReplaceAll(req.Path, "\\", "/"))
+	if _, err := mgr.Resolve(sharePath); err != nil {
 		writeErr(w, http.StatusNotFound, "path not found")
 		return
 	}
-	if _, err := mgr.Stat(req.Path); err != nil {
+	if _, err := mgr.Stat(sharePath); err != nil {
 		writeErr(w, http.StatusNotFound, "path not found")
 		return
+	}
+	// Store share passwords hashed; legacy plaintext values remain readable.
+	secret := ""
+	if req.Password != "" {
+		h, err := auth.HashPassword(req.Password)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "hash error")
+			return
+		}
+		secret = h
 	}
 	sh := &store.Share{
-		Token:     newToken(req.Path),
+		Token:     newToken(),
 		Scope:     req.Scope,
-		Path:      req.Path,
-		Password:  req.Password,
+		Path:      sharePath,
+		Password:  secret,
 		ExpiresAt: time.Unix(req.ExpiresAt, 0),
 		AllowDown: req.AllowDown,
 		MaxUses:   req.MaxUses,
@@ -1074,7 +1221,7 @@ func (s *Server) handleShareToken(next http.HandlerFunc) http.HandlerFunc {
 		}
 		// Optional password via ?pw= query param.
 		if sh.Password != "" {
-			if r.URL.Query().Get("pw") != sh.Password {
+			if !auth.VerifyPassword(sh.Password, r.URL.Query().Get("pw")) {
 				writeErr(w, http.StatusUnauthorized, "password required")
 				return
 			}
@@ -1089,13 +1236,263 @@ func (s *Server) handleShareToken(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func newToken(seed string) string {
-	return sha256Sum(seed + strconv.FormatInt(time.Now().UnixNano(), 10))
+// ---- public share pages ----
+
+// publicShare resolves a share token for anonymous access, enforcing expiry,
+// use limits and the optional password.
+func (s *Server) publicShare(w http.ResponseWriter, r *http.Request) (*store.Share, bool) {
+	sh, err := s.store.GetShare(chi.URLParam(r, "token"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "share not found")
+		return nil, false
+	}
+	if sh.ExpiresAt.Unix() > 0 && time.Now().After(sh.ExpiresAt) {
+		writeErr(w, http.StatusGone, "share expired")
+		return nil, false
+	}
+	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
+		writeErr(w, http.StatusGone, "share exhausted")
+		return nil, false
+	}
+	if sh.Password != "" && !auth.VerifyPassword(sh.Password, r.URL.Query().Get("pw")) {
+		writeErr(w, http.StatusUnauthorized, "password required")
+		return nil, false
+	}
+	return sh, true
 }
 
-func sha256Sum(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+// publicTarget maps a path relative to the shared root onto the filesystem while
+// preventing escapes outside the shared item.
+func (s *Server) publicTarget(sh *store.Share, rel string) (*fsops.Manager, string, string, error) {
+	mgr, err := s.mgrFor(sh.Scope)
+	if err != nil {
+		return nil, "", "", err
+	}
+	root := path.Clean("/" + strings.ReplaceAll(sh.Path, "\\", "/"))
+	rootAbs, err := mgr.Resolve(root)
+	if err != nil {
+		return nil, "", "", err
+	}
+	clean := path.Clean("/" + strings.ReplaceAll(rel, "\\", "/"))
+	// A shared file has no children.
+	if fi, err := os.Stat(rootAbs); err == nil && !fi.IsDir() && clean != "/" {
+		return nil, "", "", fsops.ErrInvalid
+	}
+	virt := root
+	if clean != "/" {
+		virt = path.Join(root, clean)
+	}
+	if root != "/" && virt != root && !strings.HasPrefix(virt, root+"/") {
+		return nil, "", "", fsops.ErrNotInRoot
+	}
+	abs, err := mgr.Resolve(virt)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return mgr, virt, abs, nil
+}
+
+// handlePublicMeta describes a share without requiring its password, so the
+// page can render the item name and ask for a password when needed.
+func (s *Server) handlePublicMeta(w http.ResponseWriter, r *http.Request) {
+	sh, err := s.store.GetShare(chi.URLParam(r, "token"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "share not found")
+		return
+	}
+	if sh.ExpiresAt.Unix() > 0 && time.Now().After(sh.ExpiresAt) {
+		writeErr(w, http.StatusGone, "share expired")
+		return
+	}
+	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
+		writeErr(w, http.StatusGone, "share exhausted")
+		return
+	}
+	_, _, abs, err := s.publicTarget(sh, "/")
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "share not found")
+		return
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "share not found")
+		return
+	}
+	name := filepath.Base(abs)
+	// A share of the storage root has no meaningful basename.
+	if path.Clean("/"+strings.ReplaceAll(sh.Path, "\\", "/")) == "/" {
+		name = "Shared files"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token": sh.Token, "name": name, "is_dir": fi.IsDir(),
+		"password_required": sh.Password != "", "allow_down": sh.AllowDown,
+		"expires_at": sh.ExpiresAt, "max_uses": sh.MaxUses, "used": sh.Used,
+	})
+}
+
+// handlePublicCheck validates a password (and expiry/usage) without listing,
+// which is useful for single-file shares.
+func (s *Server) handlePublicCheck(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.publicShare(w, r); !ok {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handlePublicList lists a folder inside a share. Paths are relative to the
+// shared item ("" or "/" is its root).
+func (s *Server) handlePublicList(w http.ResponseWriter, r *http.Request) {
+	sh, ok := s.publicShare(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	mgr, virt, abs, err := s.publicTarget(sh, rel)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+		writeErr(w, http.StatusBadRequest, "not a folder")
+		return
+	}
+	entries, err := mgr.List(virt)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	base := path.Clean("/" + strings.ReplaceAll(rel, "\\", "/"))
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		p := e.Name
+		if base != "/" {
+			p = path.Join(base, e.Name)
+		}
+		out = append(out, map[string]any{
+			"name": e.Name, "is_dir": e.IsDir, "size": e.Size, "mtime": e.ModTime, "path": p,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": base, "entries": out, "allow_down": sh.AllowDown})
+}
+
+// handlePublicFile serves a file inside a share (Range-capable). Downloads can
+// be blocked per share; inline previews remain possible.
+func (s *Server) handlePublicFile(w http.ResponseWriter, r *http.Request) {
+	sh, ok := s.publicShare(w, r)
+	if !ok {
+		return
+	}
+	_, _, abs, err := s.publicTarget(sh, r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	file, err := os.Open(abs)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	defer file.Close()
+	st, err := file.Stat()
+	if err != nil || st.IsDir() {
+		writeErr(w, http.StatusBadRequest, "not a file")
+		return
+	}
+	inline := r.URL.Query().Get("inline") != ""
+	if !inline && !sh.AllowDown {
+		writeErr(w, http.StatusForbidden, "downloads are disabled for this share")
+		return
+	}
+	name := filepath.Base(abs)
+	if inline {
+		w.Header().Set("Content-Disposition", "inline")
+	} else {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+escapeQuote(name)+`"`)
+	}
+	if ct := mime.TypeByExtension(filepath.Ext(name)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Header.Get("Range") == "" {
+		_ = s.store.BumpShareUsed(sh.ID)
+	}
+	http.ServeContent(w, r, name, st.ModTime(), file)
+}
+
+// handlePublicThumb serves a cached thumbnail for an image inside a share.
+func (s *Server) handlePublicThumb(w http.ResponseWriter, r *http.Request) {
+	sh, ok := s.publicShare(w, r)
+	if !ok {
+		return
+	}
+	_, _, abs, err := s.publicTarget(sh, r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	if !preview.SupportedImage(abs) {
+		writeErr(w, http.StatusUnsupportedMediaType, "not an image")
+		return
+	}
+	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	q, _ := strconv.Atoi(r.URL.Query().Get("q"))
+	thumb, err := s.prev.Thumb(abs, size, q)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(thumb)
+}
+
+// handlePublicZip streams a folder (or file) inside a share as a zip archive.
+func (s *Server) handlePublicZip(w http.ResponseWriter, r *http.Request) {
+	sh, ok := s.publicShare(w, r)
+	if !ok {
+		return
+	}
+	if !sh.AllowDown {
+		writeErr(w, http.StatusForbidden, "downloads are disabled for this share")
+		return
+	}
+	_, _, abs, err := s.publicTarget(sh, r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	name := filepath.Base(abs)
+	if name == "" || name == "/" || name == "." {
+		name = "share"
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+escapeQuote(name)+`.zip"`)
+	_ = s.store.BumpShareUsed(sh.ID)
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+	if st.IsDir() {
+		if err := addZipEntry(zw, abs, name); err != nil {
+			s.log.Warn("public zip failed", "path", abs, "err", err)
+		}
+		return
+	}
+	if err := addZipFile(zw, abs, name, st); err != nil {
+		s.log.Warn("public zip failed", "path", abs, "err", err)
+	}
+}
+
+func newToken() string {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		// Extremely unlikely; fall back to a time-derived value.
+		return hex.EncodeToString([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
+	}
+	return hex.EncodeToString(buf)
 }
 
 func escapeQuote(s string) string {

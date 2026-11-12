@@ -20,4 +20,5 @@ services:
 
     environment:
       - SECRET=${SECRET:-}
+      - TRASH_RETENTION_DAYS=${TRASH_RETENTION_DAYS:-30}
 

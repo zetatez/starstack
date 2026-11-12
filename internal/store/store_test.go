@@ -100,3 +100,28 @@ func TestSessionRotation(t *testing.T) {
 		t.Errorf("rotated session: %d err=%v", uID, err)
 	}
 }
+
+func TestListExpiredTrash(t *testing.T) {
+	s, err := store.Open(t.TempDir() + "/t.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	hash, _ := auth.HashPassword("pw")
+	uid, _ := s.CreateUser("dave", hash, false)
+	e := &store.TrashEntry{OrigPath: "me:/a.txt", TrashPath: "/nonexistent/a.txt", Size: 1}
+	if err := s.AddTrash(uid, e); err != nil {
+		t.Fatal(err)
+	}
+	// A future cutoff treats the fresh entry as expired.
+	got, err := s.ListExpiredTrash(time.Now().Add(time.Hour).Unix())
+	if err != nil || len(got) != 1 {
+		t.Fatalf("expired trash: %+v err=%v", got, err)
+	}
+	// A past cutoff leaves it alone.
+	got, err = s.ListExpiredTrash(time.Now().Add(-time.Hour).Unix())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("fresh trash should survive: %+v err=%v", got, err)
+	}
+}

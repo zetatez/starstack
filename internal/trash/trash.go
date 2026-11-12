@@ -118,6 +118,29 @@ func (s *Service) Purge(userID, id int64) error {
 	return s.store.DeleteTrashRow(id)
 }
 
+// PruneExpired permanently deletes trash entries older than the given number of
+// days (Nextcloud-style trash retention). A non-positive value keeps them forever.
+func (s *Service) PruneExpired(days int) (int, error) {
+	if days <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().AddDate(0, 0, -days).Unix()
+	entries, err := s.store.ListExpiredTrash(cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if err := os.RemoveAll(e.TrashPath); err != nil {
+			continue
+		}
+		pruneEmptyParent(filepath.Dir(e.TrashPath))
+		_ = s.store.DeleteTrashRow(e.ID)
+		n++
+	}
+	return n, nil
+}
+
 // Empty deletes every trash entry for the user.
 func (s *Service) Empty(userID int64) (int, error) {
 	entries, err := s.store.ListTrash(userID)

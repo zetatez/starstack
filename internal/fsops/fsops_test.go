@@ -120,14 +120,53 @@ func TestCopy(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(m.Root, "docs", "src", "b.txt")); err != nil || string(b) != "b" {
 		t.Fatalf("copied nested file: %v %q", err, b)
 	}
-	// Collision with existing name must fail.
-	if err := m.Copy("/src", "/docs"); err == nil {
-		t.Error("copying onto existing destination should fail")
+	// Collision with an existing name keeps both (never clobbers).
+	if err := m.Copy("/src", "/docs"); err != nil {
+		t.Fatalf("second copy should keep both: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(m.Root, "docs", "src (1)", "b.txt")); err != nil || string(b) != "b" {
+		t.Fatalf("kept-both copy missing: %v %q", err, b)
+	}
+	if b, err := os.ReadFile(filepath.Join(m.Root, "docs", "src", "b.txt")); err != nil || string(b) != "b" {
+		t.Fatalf("original copy was disturbed: %v %q", err, b)
 	}
 	// Copying a dir into itself must fail.
 	if err := m.Copy("/docs", "/docs/src"); err == nil {
 		t.Error("copying into itself should fail")
 	}
+}
+
+func TestCreateUnique(t *testing.T) {
+	dir := t.TempDir()
+	f1, n1, err := CreateUnique(dir, "report.txt")
+	if err != nil || n1 != "report.txt" {
+		t.Fatalf("first create: %q %v", n1, err)
+	}
+	f1.Close()
+	f2, n2, err := CreateUnique(dir, "report.txt")
+	if err != nil || n2 != "report (1).txt" {
+		t.Fatalf("second create: %q %v", n2, err)
+	}
+	f2.Close()
+	f3, n3, err := CreateUnique(dir, "report.txt")
+	if err != nil || n3 != "report (2).txt" {
+		t.Fatalf("third create: %q %v", n3, err)
+	}
+	f3.Close()
+	if n := UniqueName(dir, "report.txt"); n != "report (3).txt" {
+		t.Fatalf("unique name: %q", n)
+	}
+	// Dotfiles keep their leading dot instead of growing a leading space.
+	f4, n4, err := CreateUnique(dir, ".env")
+	if err != nil || n4 != ".env" {
+		t.Fatalf("dotfile create: %q %v", n4, err)
+	}
+	f4.Close()
+	f5, n5, err := CreateUnique(dir, ".env")
+	if err != nil || n5 != ".env (1)" {
+		t.Fatalf("dotfile keep-both: %q %v", n5, err)
+	}
+	f5.Close()
 }
 
 func TestRenameRejectsSeparators(t *testing.T) {

@@ -70,3 +70,40 @@ func lenMust(es []store.TrashEntry, err error) int {
 	}
 	return len(es)
 }
+
+func TestPruneExpiredKeepsRecent(t *testing.T) {
+	base := t.TempDir()
+	st, err := store.Open(base + "/db.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc, err := New(st, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := fsops.New(filepath.Join(base, "users"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, _ := auth.HashPassword("pw")
+	uid, _ := st.CreateUser("u", hash, false)
+	if err := os.WriteFile(filepath.Join(mgr.Root, "a.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Trash(uid, mgr, "me", "/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recently deleted items survive a normal retention window.
+	if n, err := svc.PruneExpired(30); err != nil || n != 0 {
+		t.Fatalf("recent trash must be kept: n=%d err=%v", n, err)
+	}
+	if lenMust(svc.List(uid)) != 1 {
+		t.Fatal("recent trash entry was removed")
+	}
+	// Retention 0 disables auto-purge.
+	if n, err := svc.PruneExpired(0); err != nil || n != 0 {
+		t.Fatalf("retention 0 must keep: n=%d err=%v", n, err)
+	}
+}

@@ -399,6 +399,30 @@ func (s *Store) ListTrash(userID int64) ([]TrashEntry, error) {
 	return out, rows.Err()
 }
 
+// ListExpiredTrash returns trash rows deleted before the given unix cutoff,
+// across all users (used by the retention job).
+func (s *Store) ListExpiredTrash(cutoff int64) ([]TrashEntry, error) {
+	rows, err := s.db.Query(
+		`SELECT id, orig_path, trash_path, is_dir, size, deleted_at
+		 FROM trash WHERE deleted_at < ?`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TrashEntry, 0, 32)
+	for rows.Next() {
+		var e TrashEntry
+		var isDir, deleted int64
+		if err := rows.Scan(&e.ID, &e.OrigPath, &e.TrashPath, &isDir, &e.Size, &deleted); err != nil {
+			return nil, err
+		}
+		e.IsDir = isDir != 0
+		e.DeletedAt = time.Unix(deleted, 0)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetTrash(userID, id int64) (*TrashEntry, error) {
 	row := s.db.QueryRow(
 		`SELECT id, orig_path, trash_path, is_dir, size, deleted_at

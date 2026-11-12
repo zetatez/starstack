@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +20,8 @@ type Config struct {
 	Log         Log
 	MaxUploadMB int64
 	CacheMB     int64
+	// TrashRetentionDays auto-purges trash older than this many days (0 = forever).
+	TrashRetentionDays int
 }
 
 // Log configures backend logging. File is optional; when empty logs go to stdout.
@@ -30,12 +33,13 @@ type Log struct {
 // FromEnv builds a Config from environment variables, applying defaults.
 func FromEnv() *Config {
 	cfg := &Config{
-		Listen:      getenv("LISTEN", ":8290"),
-		DataDir:     getenv("DATA_DIR", "/app/data"),
-		ShareRoot:   getenv("SHARE_ROOT", "/share"),
-		Log:         Log{Level: getenv("LOG_LEVEL", "info"), File: getenv("LOG_FILE", "")},
-		MaxUploadMB: 10240, // 10 GiB default
-		CacheMB:     2048,  // 2 GiB cache budget default
+		Listen:             getenv("LISTEN", ":8290"),
+		DataDir:            getenv("DATA_DIR", "/app/data"),
+		ShareRoot:          getenv("SHARE_ROOT", "/share"),
+		Log:                Log{Level: getenv("LOG_LEVEL", "info"), File: getenv("LOG_FILE", "")},
+		MaxUploadMB:        10240, // 10 GiB default
+		CacheMB:            2048,  // 2 GiB cache budget default
+		TrashRetentionDays: envInt("TRASH_RETENTION_DAYS", 30),
 	}
 	cfg.Secret = getenv("SECRET", "")
 	if cfg.Secret == "" {
@@ -48,6 +52,15 @@ func FromEnv() *Config {
 func getenv(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
 	}
 	return def
 }
