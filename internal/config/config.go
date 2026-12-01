@@ -37,8 +37,8 @@ func FromEnv() *Config {
 		DataDir:            getenv("DATA_DIR", "/app/data"),
 		ShareRoot:          getenv("SHARE_ROOT", "/share"),
 		Log:                Log{Level: getenv("LOG_LEVEL", "info"), File: getenv("LOG_FILE", "")},
-		MaxUploadMB:        10240, // 10 GiB default
-		CacheMB:            2048,  // 2 GiB cache budget default
+		MaxUploadMB:        10240,                      // 10 GiB default
+		CacheMB:            envInt64("CACHE_MB", 2048), // thumbnail disk budget
 		TrashRetentionDays: envInt("TRASH_RETENTION_DAYS", 30),
 	}
 	cfg.Secret = getenv("SECRET", "")
@@ -59,6 +59,15 @@ func getenv(key, def string) string {
 func envInt(key string, def int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envInt64(key string, def int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
 		}
 	}

@@ -71,14 +71,22 @@ export function getRefresh(): string { return refreshToken; }
 export function clearTokens() { accessToken = ''; refreshToken = ''; }
 
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
-  if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`;
-  const res = await fetch(baseURL() + url, {
-    method,
-    headers,
-    body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
-  });
+  const send = (token: string) => {
+    const headers: Record<string, string> = {};
+    if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return fetch(baseURL() + url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
+    });
+  };
+  let res = await send(accessToken);
+  // The access token lives 15 minutes; refresh it once and replay instead of
+  // surfacing an error the user would have to fix by reloading the page.
+  if (res.status === 401 && refreshToken && !url.startsWith('/api/auth/')) {
+    if (await refreshSession()) res = await send(accessToken);
+  }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).error ?? msg; } catch { /* ignore */ }
@@ -143,14 +151,29 @@ export interface UploadResult {
   renamed: boolean;
 }
 
+// Single-flight refresh: refresh tokens rotate on use, so concurrent 401s must
+// share one call instead of rotating in parallel and invalidating each other.
+let refreshInFlight: Promise<boolean> | null = null;
+
+function refreshSession(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    if (!refreshToken) return false;
+    try {
+      const s = await request<Session>('POST', '/api/auth/refresh', { refresh_token: refreshToken });
+      setTokens(s.access_token, s.refresh_token);
+      return true;
+    } catch {
+      clearTokens(); // dead session: stop retrying and fall back to the login screen
+      return false;
+    }
+  })().finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
+}
+
 /** Attempt to refresh the access token using the stored refresh token. */
-export async function tryRefresh(): Promise<boolean> {
-  if (!refreshToken) return false;
-  try {
-    const s = await request<Session>('POST', '/api/auth/refresh', { refresh_token: refreshToken });
-    setTokens(s.access_token, s.refresh_token);
-    return true;
-  } catch { return false; }
+export function tryRefresh(): Promise<boolean> {
+  return refreshSession();
 }
 
 export const api = {

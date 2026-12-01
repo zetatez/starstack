@@ -10,6 +10,12 @@ services:
         - network.host
     image: starstack:latest
     restart: unless-stopped
+    # SIGTERM (not the nginx image default SIGQUIT) reaches entrypoint.sh, which
+    # forwards it to nginx and the Go API so in-flight transfers can finish.
+    stop_signal: SIGTERM
+    # Longer than the default 10s: nginx drains in-flight requests while the API
+    # shuts down, and the image must not be SIGKILLed mid-transfer.
+    stop_grace_period: 30s
 
     ports:
       - "${PORT:-8290}:80"

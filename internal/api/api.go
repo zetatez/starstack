@@ -4,7 +4,11 @@ package api
 import (
 	"archive/zip"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,12 +17,14 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -42,6 +48,11 @@ type Server struct {
 	trash *trash.Service
 	prev  *preview.Service
 	log   *slog.Logger
+	login *loginLimiter
+	// once keeps a directly constructed Server usable by external tests that
+	// call handlers without going through New.
+	once  sync.Once
+	locks shareLocks
 }
 
 // New constructs the Server and its dependency managers.
@@ -58,7 +69,11 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger) (*Server, error)
 	if err != nil {
 		return nil, fmt.Errorf("trash init: %w", err)
 	}
-	pv, err := preview.New(preview.Options{CacheDir: filepath.Join(cfg.DataDir, "cache"), MemoryEntries: 2048})
+	pv, err := preview.New(preview.Options{
+		CacheDir:      filepath.Join(cfg.DataDir, "cache"),
+		MemoryEntries: 2048,
+		CacheMB:       cfg.CacheMB,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("preview init: %w", err)
 	}
@@ -66,6 +81,7 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger) (*Server, error)
 		cfg: cfg, store: st, log: log,
 		auth: auth.New(st, cfg.Secret),
 		fu:   fu, fsu: fsu, trash: ts, prev: pv,
+		login: newLoginLimiter(),
 	}, nil
 }
 
@@ -73,7 +89,6 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger) (*Server, error)
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(cors)
 
@@ -146,22 +161,68 @@ func (s *Server) Routes() http.Handler {
 func (s *Server) Housekeep() {
 	_ = s.store.PruneSessions()
 	_ = s.store.PruneShares()
+	s.throttle().gc()
 	if n, err := s.trash.PruneExpired(s.cfg.TrashRetentionDays); err == nil && n > 0 {
 		s.log.Info("trash auto-purged", "count", n, "retention_days", s.cfg.TrashRetentionDays)
 	}
+	if s.prev != nil {
+		if removed, err := s.prev.Purge(); err == nil && removed > 0 {
+			s.log.Info("thumbnail cache trimmed", "removed", removed)
+		}
+	}
+}
+
+// throttle returns the login limiter, lazily creating it so handlers behave the
+// same on a zero-value Server as on one built by New.
+func (s *Server) throttle() *loginLimiter {
+	s.once.Do(func() {
+		if s.login == nil {
+			s.login = newLoginLimiter()
+		}
+	})
+	return s.login
 }
 
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Auth rides on the Authorization header, never cookies, so credential
+		// mode is not enabled and "*" stays a legal wildcard. Never pair "*"
+		// with Access-Control-Allow-Credentials.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,Range")
+		setVary(w.Header(), "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// setVary merges the given fields into the Vary header, preserving unrelated
+// values set by handlers and never repeating a field.
+func setVary(h http.Header, fields ...string) {
+	seen := make(map[string]bool, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, existing := range h.Values("Vary") {
+		for _, f := range strings.Split(existing, ",") {
+			f = strings.TrimSpace(f)
+			if f == "" || seen[strings.ToLower(f)] {
+				continue
+			}
+			seen[strings.ToLower(f)] = true
+			out = append(out, f)
+		}
+	}
+	for _, f := range fields {
+		if seen[strings.ToLower(f)] {
+			continue
+		}
+		seen[strings.ToLower(f)] = true
+		out = append(out, f)
+	}
+	h.Set("Vary", strings.Join(out, ", "))
 }
 
 // ---- helpers ----
@@ -202,6 +263,148 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // ---- auth handlers ----
 
+// loginFailedMsg is the only message a failed login may return: unknown user,
+// wrong password and disabled account are indistinguishable to a caller.
+const loginFailedMsg = "invalid credentials"
+
+// Login throttling keeps credential stuffing from turning into a free oracle.
+// Buckets are keyed by client IP and normalized username; a failure threshold
+// starts an exponential backoff and the map is capped so a flood of distinct
+// keys cannot grow memory without bound.
+const (
+	loginFailLimit  = 5
+	loginBlockBase  = 30 * time.Second
+	loginBlockMax   = 15 * time.Minute
+	loginEntryTTL   = 30 * time.Minute
+	loginMaxEntries = 4096
+)
+
+type loginEntry struct {
+	fails   int
+	blocked time.Time // attempts rejected until this instant
+	expires time.Time // idle entry is evicted after this instant
+}
+
+type loginLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*loginEntry
+}
+
+func newLoginLimiter() *loginLimiter {
+	return &loginLimiter{entries: make(map[string]*loginEntry)}
+}
+
+// blockedFor reports how long the caller must wait before any key allows
+// another attempt.
+func (l *loginLimiter) blockedFor(keys ...string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	var wait time.Duration
+	for _, k := range keys {
+		if e := l.entries[k]; e != nil && now.Before(e.blocked) {
+			if d := e.blocked.Sub(now); d > wait {
+				wait = d
+			}
+		}
+	}
+	return wait
+}
+
+// fail charges one failed attempt to every key and extends the backoff once
+// the threshold is crossed.
+func (l *loginLimiter) fail(keys ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	for _, k := range keys {
+		e := l.entries[k]
+		if e == nil {
+			if len(l.entries) >= loginMaxEntries {
+				l.sweepLocked(now)
+				// Live entries fill the map: drop the accounting instead of
+				// growing without limit. The IP bucket still throttles.
+				if len(l.entries) >= loginMaxEntries {
+					continue
+				}
+			}
+			e = &loginEntry{}
+			l.entries[k] = e
+		}
+		e.fails++
+		e.expires = now.Add(loginEntryTTL)
+		if e.fails >= loginFailLimit {
+			shift := e.fails - loginFailLimit
+			if shift > 5 {
+				shift = 5
+			}
+			d := loginBlockBase << shift
+			if d > loginBlockMax || d <= 0 {
+				d = loginBlockMax
+			}
+			e.blocked = now.Add(d)
+		}
+	}
+}
+
+// succeed clears the failure history after a good login.
+func (l *loginLimiter) succeed(keys ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range keys {
+		delete(l.entries, k)
+	}
+}
+
+// gc drops expired buckets; Housekeep calls it on every cycle.
+func (l *loginLimiter) gc() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweepLocked(time.Now())
+}
+
+func (l *loginLimiter) sweepLocked(now time.Time) {
+	for k, e := range l.entries {
+		if now.After(e.expires) && !now.Before(e.blocked) {
+			delete(l.entries, k)
+		}
+	}
+}
+
+// clientIP is the caller address used for throttling. nginx overwrites
+// X-Real-IP with $remote_addr, so that header is the only proxy hint trusted;
+// X-Forwarded-For is client-appendable and chi's RealIP parsing is deprecated.
+// Direct connections fall back to the RemoteAddr host.
+func clientIP(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); v != "" {
+		if ip := net.ParseIP(v); ip != nil {
+			return ip.String()
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// loginKeys derives the buckets one attempt touches: the client IP plus the
+// normalized username, so neither a single host nor a single account can be
+// hammered.
+func loginKeys(r *http.Request, username string) []string {
+	return []string{"ip:" + clientIP(r), "user:" + strings.ToLower(strings.TrimSpace(username))}
+}
+
+// dummyBcryptHash is a real hash of a password that is never accepted. It gives
+// the paths that never reach a stored hash (unknown user, disabled account) the
+// same bcrypt cost as a genuine failed comparison.
+var dummyBcryptHash = sync.OnceValue(func() string {
+	h, err := auth.HashPassword("starstack-timing-placeholder")
+	if err != nil {
+		return ""
+	}
+	return h
+})
+
 // handleFirstUser reports whether any user exists (to UI bootstrap admin).
 func (s *Server) handleFirstUser(w http.ResponseWriter, r *http.Request) {
 	n, err := s.store.CountUsers()
@@ -221,6 +424,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad request")
 		return
 	}
+	keys := loginKeys(r, req.Username)
+	if wait := s.throttle().blockedFor(keys...); wait > 0 {
+		// Back off tells an attacker nothing about the account, only that this
+		// IP+username pair has been guessing.
+		w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+		return
+	}
 	// Only the very first login bootstraps the admin account. After that,
 	// unknown usernames are rejected, so deleted users cannot recreate
 	// themselves by logging in again.
@@ -237,17 +448,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	access, refresh, u, err := s.auth.Login(req.Username, req.Password)
 	if err != nil {
-		if errors.Is(err, auth.ErrUnauth) || errors.Is(err, auth.ErrInvalid) {
-			writeErr(w, http.StatusUnauthorized, "invalid username or password")
-			return
-		}
-		writeErr(w, http.StatusForbidden, "account disabled")
+		// Unknown user, wrong password, disabled account and storage errors all
+		// look identical: no enumeration and no hint about account state.
+		s.equalizeLoginCost(req.Username, req.Password)
+		s.throttle().fail(keys...)
+		writeErr(w, http.StatusUnauthorized, loginFailedMsg)
 		return
 	}
+	s.throttle().succeed(keys...)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": access, "refresh_token": refresh,
 		"user": map[string]any{"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin},
 	})
+}
+
+// equalizeLoginCost spends one bcrypt comparison when Login returned before it
+// reached a stored hash (unknown user, disabled account), so the response time
+// does not reveal which of those happened.
+func (s *Server) equalizeLoginCost(username, password string) {
+	if u, err := s.store.GetUserByName(username); err == nil && !u.Disabled {
+		return // the failed Login already compared the real hash
+	}
+	auth.ComparePassword(dummyBcryptHash(), password)
 }
 
 // ensureUser creates the user on first run deterministically (idempotent).
@@ -305,7 +527,9 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		u, err := s.auth.ParseAccessToken(token)
-		if err != nil || u == nil {
+		// A disabled account is rejected immediately, not when its 15-minute
+		// access token happens to expire.
+		if err != nil || u == nil || u.Disabled {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -387,7 +611,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 // handleSetUserState enables/disables a user (admin only).
 func (s *Server) handleSetUserState(w http.ResponseWriter, r *http.Request) {
-	if !s.currentUser(r).IsAdmin {
+	me := s.currentUser(r)
+	if !me.IsAdmin {
 		writeErr(w, http.StatusForbidden, "admin only")
 		return
 	}
@@ -401,6 +626,21 @@ func (s *Server) handleSetUserState(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Disabled == nil {
 		writeErr(w, http.StatusBadRequest, "disabled required")
+		return
+	}
+	// Same self/last-admin guards as account deletion, so an admin can never
+	// lock the only remaining login out of the system.
+	if id == me.ID {
+		writeErr(w, http.StatusBadRequest, "cannot change your own account state")
+		return
+	}
+	u, err := s.store.GetUserByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if *req.Disabled && u.IsAdmin && !u.Disabled && s.store.CountActiveAdmins() <= 1 {
+		writeErr(w, http.StatusBadRequest, "cannot disable the last admin")
 		return
 	}
 	if err := s.store.SetDisabled(id, *req.Disabled); err != nil {
@@ -462,8 +702,8 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
-	// Refuse to drop the final admin so the system is never locked out.
-	if u.IsAdmin && s.store.CountAdmins() <= 1 {
+	// Refuse to drop the final active admin so the system is never locked out.
+	if u.IsAdmin && !u.Disabled && s.store.CountActiveAdmins() <= 1 {
 		writeErr(w, http.StatusBadRequest, "cannot delete the last admin")
 		return
 	}
@@ -476,7 +716,10 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 // ---- file operations ----
 
-func (s *Server) fileParams(r *http.Request) (scope, virtual string, err error) {
+// fileParams reads the scope/path pair shared by every file endpoint. Both are
+// optional: an empty scope means the personal space and an empty path the root,
+// so there is no error to report.
+func (s *Server) fileParams(r *http.Request) (scope, virtual string) {
 	scope = r.URL.Query().Get("scope")
 	if scope == "" {
 		scope = "me"
@@ -485,22 +728,50 @@ func (s *Server) fileParams(r *http.Request) (scope, virtual string, err error) 
 	if virtual == "" {
 		virtual = "/"
 	}
-	return scope, virtual, nil
+	return scope, virtual
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	scope, virtual, _ := s.fileParams(r)
+	scope, virtual := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	entries, err := mgr.List(virtual)
+	opt, err := listOptions(r)
 	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := mgr.ListPage(virtual, opt)
+	if err != nil {
+		if errors.Is(err, fsops.ErrInvalidCursor) {
+			writeErr(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
 		writeErr(w, http.StatusNotFound, "path not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": virtual, "entries": entries})
+	// "entries" and "path" keep their old meaning; next_cursor is additive.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path": virtual, "entries": page.Entries,
+		"next_cursor": page.NextCursor, "total": page.Total,
+	})
+}
+
+// listOptions parses the optional limit/cursor pagination parameters. A bad
+// limit or cursor is a client error, never a silently different page.
+func listOptions(r *http.Request) (fsops.ListOptions, error) {
+	var opt fsops.ListOptions
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return opt, fmt.Errorf("invalid limit")
+		}
+		opt.Limit = n
+	}
+	opt.Cursor = r.URL.Query().Get("cursor")
+	return opt, nil
 }
 
 // SearchHit is a file entry found by a recursive search, including its full
@@ -592,13 +863,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
-	scope, virtual, _ := s.fileParams(r)
+	scope, virtual := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := mgr.Mkdir(virtual); err != nil {
+		// A name that already exists is a conflict, not a bad request.
+		if errors.Is(err, fsops.ErrExist) {
+			writeErr(w, http.StatusConflict, "already exists")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -862,8 +1138,14 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve all requested paths first; abort on any invalid one.
-	absSet := make([]string, 0, len(paths))
+	type zipRoot struct {
+		virtual string
+		abs     string
+	}
+	roots := make([]zipRoot, 0, len(paths))
 	for _, p := range paths {
+		// Resolve the raw virtual path: cleaning it first would rewrite ".."
+		// away and bypass Resolve's explicit rejection of traversal segments.
 		abs, err := mgr.Resolve(p)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid path")
@@ -873,7 +1155,12 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "path not found")
 			return
 		}
-		absSet = append(absSet, abs)
+		virtual, err := virtualOf(mgr.Root, abs)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid path")
+			return
+		}
+		roots = append(roots, zipRoot{virtual: virtual, abs: abs})
 	}
 
 	// Choose a zip filename from the current directory name.
@@ -881,40 +1168,177 @@ func (s *Server) handleZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="starstack.zip"`)
 	zw := zip.NewWriter(w)
 	defer zw.Close()
-	for _, abs := range absSet {
-		if err := addZipEntry(zw, abs, filepath.Base(abs)); err != nil {
-			s.log.Warn("zip entry failed", "path", abs, "err", err)
+	used := make(map[string]bool, len(roots))
+	for _, rt := range roots {
+		name, err := archiveName(mgr.Root, rt.abs)
+		if err != nil {
+			s.log.Warn("zip entry skipped", "path", rt.abs, "err", err)
+			continue
+		}
+		// One archive-wide name set: a selection may contain a folder and a
+		// file that would otherwise land on the same entry path.
+		if err := addZipEntryAt(zw, mgr, rt.virtual, rt.abs, name, used); err != nil {
+			s.log.Warn("zip entry failed", "path", rt.abs, "err", err)
 		}
 	}
 }
 
-// addZipEntry writes a file or directory tree into the zip archive under `name`.
-func addZipEntry(zw *zip.Writer, root, name string) error {
-	fi, err := os.Stat(root)
+// virtualOf expresses a resolved absolute path as the canonical virtual path
+// under root. Re-resolving the result yields the same absolute path, which is
+// what the zip walk relies on to re-check containment of every entry.
+func virtualOf(root, abs string) (string, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(realRoot, abs)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(rel) || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fsops.ErrNotInRoot
+	}
+	return path.Clean("/" + filepath.ToSlash(rel)), nil
+}
+
+// archiveName turns an absolute path into a safe slash-separated archive name
+// relative to the storage root. Keeping the relative path means a multi-select
+// of /a/x.txt and /b/x.txt stays distinguishable instead of collapsing to two
+// entries both called "x.txt".
+func archiveName(root, abs string) (string, error) {
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return "", err
+	}
+	name := sanitizeArchiveName(filepath.ToSlash(rel))
+	if name == "" {
+		// The root itself: name it after the directory, never an empty entry.
+		name = sanitizeArchiveName(filepath.Base(filepath.Clean(root)))
+		if name == "" {
+			name = "files"
+		}
+	}
+	return name, nil
+}
+
+// sanitizeArchiveName drops empty, "." and ".." segments plus Windows drive
+// prefixes so an archive entry can never escape its own extraction directory.
+func sanitizeArchiveName(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	parts := make([]string, 0, 8)
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, ":") {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+// uniqueArchiveName reserves name and appends " (1)", " (2)", ... to a later
+// entry with the same path, matching how uploads resolve name clashes.
+func uniqueArchiveName(used map[string]bool, name string) string {
+	if name == "" {
+		name = "files"
+	}
+	if !used[name] {
+		used[name] = true
+		return name
+	}
+	ext := path.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for i := 1; i < 10000; i++ {
+		cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if !used[cand] {
+			used[cand] = true
+			return cand
+		}
+	}
+	cand := fmt.Sprintf("%s (%d)%s", base, time.Now().UnixNano(), ext)
+	used[cand] = true
+	return cand
+}
+
+// addZipEntryAt writes the entry at virtual/root. Every walked path is
+// re-validated through Resolve and rejected if it is a symlink: a symlink
+// planted inside an otherwise authorised directory must not pull its target
+// (possibly outside the storage root) into the archive.
+func addZipEntryAt(zw *zip.Writer, mgr *fsops.Manager, virtual, abs, name string, used map[string]bool) error {
+	name = uniqueArchiveName(used, name)
+	return walkZipEntry(zw, mgr, virtual, abs, name, used, func(p, arc string, fi fs.FileInfo) error {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			// Skip: opening the path would follow the link.
+			return nil
+		}
+		return addZipFile(zw, p, arc, fi)
+	})
+}
+
+// walkZipEntry enumerates one authorised entry and hands every regular file to
+// emit. Resource paths are re-resolved from the virtual path so containment is
+// re-checked immediately before each read, and Lstat (not Stat) is used so a
+// symlink is visible instead of silently followed.
+func walkZipEntry(zw *zip.Writer, mgr *fsops.Manager, virtual, abs, name string,
+	used map[string]bool,
+	emit func(p, arc string, fi fs.FileInfo) error) error {
+	fi, err := os.Lstat(abs)
 	if err != nil {
 		return err
 	}
 	if !fi.IsDir() {
-		return addZipFile(zw, root, name, fi)
+		// The DoS-safe re-check: the leaf may have been swapped for a symlink
+		// after the initial Resolve.
+		checked, err := mgr.Resolve(virtual)
+		if err != nil || checked != abs {
+			return nil
+		}
+		return emit(abs, name, fi)
 	}
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	// Reserve the directory name (with and without the trailing slash) so a
+	// nested entry can never collide with it.
+	used[name] = true
+	used[name+"/"] = true
+	_, err = zw.Create(name + "/")
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(root, p)
-		arc := name
-		if rel != "." {
-			arc = filepath.ToSlash(filepath.Join(name, rel))
+		if d.Type()&fs.ModeSymlink != 0 {
+			// Neither symlinked files nor symlinked directories are archived.
+			return nil
 		}
+		rel, _ := filepath.Rel(abs, p)
+		if rel == "." {
+			// The root directory entry was written before the walk started.
+			return nil
+		}
+		childVirtual := path.Join(virtual, filepath.ToSlash(rel))
+		resolved, rerr := mgr.Resolve(childVirtual)
+		if rerr != nil || resolved != p {
+			// Escaped root, or replaced by a symlink since the walk began.
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		arc := uniqueArchiveName(used, filepath.ToSlash(filepath.Join(name, rel)))
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
+			used[arc+"/"] = true
 			_, err = zw.Create(arc + "/")
 			return err
 		}
-		return addZipFile(zw, p, arc, info)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		return emit(p, arc, info)
 	})
 }
 
@@ -946,7 +1370,7 @@ func mustExist(abs string) error {
 
 // handleDownload serves a file with Range support for resume + streaming video.
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	scope, virtual, _ := s.fileParams(r)
+	scope, virtual := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -989,7 +1413,8 @@ func (s *Server) requirePreviewAuth(w http.ResponseWriter, r *http.Request) bool
 		writeErr(w, http.StatusUnauthorized, "missing token")
 		return false
 	}
-	if _, err := s.auth.ParseAccessToken(tok); err != nil {
+	u, err := s.auth.ParseAccessToken(tok)
+	if err != nil || u == nil || u.Disabled {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
@@ -1054,7 +1479,7 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePreviewAuth(w, r) {
 		return
 	}
-	scope, virtual, _ := s.fileParams(r)
+	scope, virtual := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1094,7 +1519,7 @@ func (s *Server) handlePreviewRaw(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePreviewAuth(w, r) {
 		return
 	}
-	scope, virtual, _ := s.fileParams(r)
+	scope, virtual := s.fileParams(r)
 	mgr, err := s.mgrFor(scope)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1194,6 +1619,12 @@ func (s *Server) handleCreateShare(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	sh, err := s.store.GetShare(token)
+	// A share owned by somebody else must look exactly like a missing one.
+	if err != nil || sh.CreatedBy != s.currentUser(r).ID {
+		writeErr(w, http.StatusNotFound, "share not found")
+		return
+	}
 	if err := s.store.DeleteShare(token); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
@@ -1201,32 +1632,75 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// shareLocks serializes the "check used_count < max_uses, then bump" step per
+// share token, so parallel opens cannot both claim the last free use. Entries
+// are reference-counted and dropped once idle, keeping the map as small as the
+// number of logs in flight.
+type shareLocks struct {
+	mu sync.Mutex
+	m  map[string]*shareLock
+}
+
+type shareLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (l *shareLocks) acquire(token string) func() {
+	l.mu.Lock()
+	sl := l.m[token]
+	if sl == nil {
+		if l.m == nil {
+			l.m = make(map[string]*shareLock)
+		}
+		sl = &shareLock{}
+		l.m[token] = sl
+	}
+	sl.refs++
+	l.mu.Unlock()
+
+	sl.mu.Lock()
+	return func() {
+		sl.mu.Unlock()
+		l.mu.Lock()
+		sl.refs--
+		if sl.refs == 0 {
+			delete(l.m, token)
+		}
+		l.mu.Unlock()
+	}
+}
+
+// chargeShareUse consumes one use for token inside the per-token critical
+// section, so parallel landing-page opens cannot overshoot max_uses. It
+// returns the share with the incremented counter, or false when the share is
+// gone or already exhausted.
+func (s *Server) chargeShareUse(token string) (*store.Share, bool) {
+	unlock := s.locks.acquire(token)
+	defer unlock()
+	sh, err := s.store.GetShare(token)
+	if err != nil {
+		return nil, false
+	}
+	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
+		return nil, false
+	}
+	if err := s.store.BumpShareUsed(sh.ID); err != nil {
+		return nil, false
+	}
+	sh.Used++
+	return sh, true
+}
+
 // handleShareToken adapts a handler so unauthenticated share links can access
-// a file/dir, enforcing expiry, use limits and an optional password.
+// a file/dir. It goes through publicShare, so it needs the same view ticket the
+// /api/public routes require and never consumes a use itself.
 func (s *Server) handleShareToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := chi.URLParam(r, "token")
-		sh, err := s.store.GetShare(token)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, "share not found")
+		sh, ok := s.publicShare(w, r)
+		if !ok {
 			return
 		}
-		if sh.ExpiresAt.Unix() > 0 && time.Now().After(sh.ExpiresAt) {
-			writeErr(w, http.StatusGone, "share expired")
-			return
-		}
-		if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
-			writeErr(w, http.StatusGone, "share exhausted")
-			return
-		}
-		// Optional password via ?pw= query param.
-		if sh.Password != "" {
-			if !auth.VerifyPassword(sh.Password, r.URL.Query().Get("pw")) {
-				writeErr(w, http.StatusUnauthorized, "password required")
-				return
-			}
-		}
-		_ = s.store.BumpShareUsed(sh.ID)
 		// Rewrite the query so the shared scope + path are served.
 		q := r.URL.Query()
 		q.Set("scope", sh.Scope)
@@ -1238,9 +1712,93 @@ func (s *Server) handleShareToken(next http.HandlerFunc) http.HandlerFunc {
 
 // ---- public share pages ----
 
-// publicShare resolves a share token for anonymous access, enforcing expiry,
-// use limits and the optional password.
-func (s *Server) publicShare(w http.ResponseWriter, r *http.Request) (*store.Share, bool) {
+// View tickets are the "this browser already opened the share" receipt. The
+// landing page (or a successful password check) issues one, and resource
+// requests must present it. That keeps max_uses accounting on the open itself
+// instead of on each Range/list/thumbnail request, so a spent share cannot be
+// re-read by hitting /list or /file directly, while a legitimate open keeps
+// streaming, range-seeking and zipping freely.
+const (
+	viewTicketTTL    = 2 * time.Hour
+	viewTicketCookie = "ss_view"
+	viewTicketPrefix = "v1"
+)
+
+// viewTicketKey derives a ticket-signing key from the server secret, domain
+// separated so the same secret cannot sign both JWTs and tickets.
+func (s *Server) viewTicketKey() []byte {
+	mac := hmac.New(sha256.New, []byte(s.cfg.Secret))
+	_, _ = mac.Write([]byte("starstack/view-ticket/v1"))
+	return mac.Sum(nil)
+}
+
+// issueViewTicket returns an opaque, replay-safe token for one share. It binds
+// only the share token and an expiry: no user data, no path, no password.
+func (s *Server) issueViewTicket(shareToken string, now time.Time) string {
+	payload := viewTicketPrefix + "." + strconv.FormatInt(now.Add(viewTicketTTL).Unix(), 10) + "." + shareToken
+	mac := hmac.New(sha256.New, s.viewTicketKey())
+	_, _ = mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// validViewTicket verifies the signature, the expiry and the share binding.
+func (s *Server) validViewTicket(shareToken, ticket string, now time.Time) bool {
+	payloadB64, sigB64, ok := strings.Cut(ticket, ".")
+	if !ok {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.viewTicketKey())
+	_, _ = mac.Write(payload)
+	if subtle.ConstantTimeCompare(sig, mac.Sum(nil)) != 1 {
+		return false
+	}
+	// payload = "v1.<exp>.<share token>"
+	parts := strings.SplitN(string(payload), ".", 3)
+	if len(parts) != 3 || parts[0] != viewTicketPrefix || parts[2] != shareToken {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || now.Unix() >= exp {
+		return false
+	}
+	return true
+}
+
+// viewTicketFrom reads the ticket from the HttpOnly cookie set by the landing
+// page, falling back to an explicit ?vt= for clients without cookies.
+func (s *Server) viewTicketFrom(r *http.Request) string {
+	if c, err := r.Cookie(viewTicketCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return r.URL.Query().Get("vt")
+}
+
+// grantViewTicket attaches a fresh ticket scoped to this share's path.
+func (s *Server) grantViewTicket(w http.ResponseWriter, shareToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:  viewTicketCookie,
+		Value: s.issueViewTicket(shareToken, time.Now()),
+		// The ticket is share-bound by its signature, so a broad API path is
+		// safe and also lets the legacy /api/share/{token}/* routes read it.
+		Path:     "/api/",
+		MaxAge:   int(viewTicketTTL / time.Second),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// loadShare fetches a share and rejects a missing or expired one. It does
+// not consume a use: only the landing page and password check do.
+func (s *Server) loadShare(w http.ResponseWriter, r *http.Request) (*store.Share, bool) {
 	sh, err := s.store.GetShare(chi.URLParam(r, "token"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "share not found")
@@ -1250,12 +1808,21 @@ func (s *Server) publicShare(w http.ResponseWriter, r *http.Request) (*store.Sha
 		writeErr(w, http.StatusGone, "share expired")
 		return nil, false
 	}
-	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
-		writeErr(w, http.StatusGone, "share exhausted")
+	return sh, true
+}
+
+// publicShare resolves a share token for a resource request (list/file/thumb/
+// zip). Access requires the view ticket issued when this browser opened the
+// share; the use counter is never touched here, so Range requests and page
+// reloads are free. A missing or invalid ticket is reported as 404 so a spent
+// share stays indistinguishable from a nonexistent one.
+func (s *Server) publicShare(w http.ResponseWriter, r *http.Request) (*store.Share, bool) {
+	sh, ok := s.loadShare(w, r)
+	if !ok {
 		return nil, false
 	}
-	if sh.Password != "" && !auth.VerifyPassword(sh.Password, r.URL.Query().Get("pw")) {
-		writeErr(w, http.StatusUnauthorized, "password required")
+	if !s.validViewTicket(sh.Token, s.viewTicketFrom(r), time.Now()) {
+		writeErr(w, http.StatusNotFound, "share not found")
 		return nil, false
 	}
 	return sh, true
@@ -1293,20 +1860,27 @@ func (s *Server) publicTarget(sh *store.Share, rel string) (*fsops.Manager, stri
 }
 
 // handlePublicMeta describes a share without requiring its password, so the
-// page can render the item name and ask for a password when needed.
+// page can render the item name and ask for a password when needed. This is
+// the share landing page: opening a password-free share consumes one use and
+// issues the view ticket that resource requests need. Password-protected
+// shares are charged by handlePublicCheck instead, so a bare URL cannot burn
+// the budget.
 func (s *Server) handlePublicMeta(w http.ResponseWriter, r *http.Request) {
-	sh, err := s.store.GetShare(chi.URLParam(r, "token"))
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "share not found")
-		return
-	}
-	if sh.ExpiresAt.Unix() > 0 && time.Now().After(sh.ExpiresAt) {
-		writeErr(w, http.StatusGone, "share expired")
+	sh, ok := s.loadShare(w, r)
+	if !ok {
 		return
 	}
 	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
 		writeErr(w, http.StatusGone, "share exhausted")
 		return
+	}
+	if sh.Password == "" {
+		charged, ok := s.chargeShareUse(sh.Token)
+		if !ok {
+			writeErr(w, http.StatusGone, "share exhausted")
+			return
+		}
+		sh = charged
 	}
 	_, _, abs, err := s.publicTarget(sh, "/")
 	if err != nil {
@@ -1317,6 +1891,11 @@ func (s *Server) handlePublicMeta(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "share not found")
 		return
+	}
+	// Only an open that was actually granted gets a ticket: a password-protected
+	// share yields one after a successful check, not from this metadata call.
+	if sh.Password == "" {
+		s.grantViewTicket(w, sh.Token)
 	}
 	name := filepath.Base(abs)
 	// A share of the storage root has no meaningful basename.
@@ -1331,11 +1910,37 @@ func (s *Server) handlePublicMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePublicCheck validates a password (and expiry/usage) without listing,
-// which is useful for single-file shares.
+// which is useful for single-file shares. A successful check opens the
+// password-protected landing page: it consumes the use handlePublicMeta left
+// uncharged and issues the view ticket, so the password is verified exactly
+// once per open rather than on every resource request.
 func (s *Server) handlePublicCheck(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.publicShare(w, r); !ok {
+	sh, ok := s.loadShare(w, r)
+	if !ok {
 		return
 	}
+	if sh.MaxUses > 0 && sh.Used >= sh.MaxUses {
+		writeErr(w, http.StatusGone, "share exhausted")
+		return
+	}
+	// A passwordless share is opened (and charged, and ticketed) by its landing
+	// page. Handing out a ticket here instead would let anyone mint unlimited
+	// tickets for free, which is exactly the bypass the ticket exists to close.
+	if sh.Password == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !auth.VerifyPassword(sh.Password, r.URL.Query().Get("pw")) {
+		writeErr(w, http.StatusUnauthorized, "password required")
+		return
+	}
+	charged, ok := s.chargeShareUse(sh.Token)
+	if !ok {
+		writeErr(w, http.StatusGone, "share exhausted")
+		return
+	}
+	sh = charged
+	s.grantViewTicket(w, sh.Token)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1413,9 +2018,6 @@ func (s *Server) handlePublicFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.Header.Get("Range") == "" {
-		_ = s.store.BumpShareUsed(sh.ID)
-	}
 	http.ServeContent(w, r, name, st.ModTime(), file)
 }
 
@@ -1456,12 +2058,12 @@ func (s *Server) handlePublicZip(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "downloads are disabled for this share")
 		return
 	}
-	_, _, abs, err := s.publicTarget(sh, r.URL.Query().Get("path"))
+	mgr, virt, abs, err := s.publicTarget(sh, r.URL.Query().Get("path"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
-	st, err := os.Stat(abs)
+	st, err := os.Lstat(abs)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
@@ -1472,13 +2074,17 @@ func (s *Server) handlePublicZip(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+escapeQuote(name)+`.zip"`)
-	_ = s.store.BumpShareUsed(sh.ID)
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 	if st.IsDir() {
-		if err := addZipEntry(zw, abs, name); err != nil {
+		if err := addZipEntryAt(zw, mgr, virt, abs, name, map[string]bool{}); err != nil {
 			s.log.Warn("public zip failed", "path", abs, "err", err)
 		}
+		return
+	}
+	// A shared file that is itself a symlink is never archived.
+	if st.Mode()&os.ModeSymlink != 0 {
+		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
 	if err := addZipFile(zw, abs, name, st); err != nil {

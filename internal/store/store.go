@@ -4,6 +4,13 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -13,7 +20,8 @@ var ErrNotFound = errors.New("not found")
 
 // Store wraps the SQLite database with prepared domain queries.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	dataDir string // on-disk data root, derived from the DB path in Open
 }
 
 // User is an account that can log into the web UI.
@@ -39,7 +47,7 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, dataDir: dataDirForDB(dbPath)}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -105,6 +113,14 @@ func (s *Store) CountUsers() (int, error) {
 func (s *Store) CountAdmins() int {
 	var n int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1`).Scan(&n)
+	return n
+}
+
+// CountActiveAdmins counts admins that can still sign in. Disabling a disabled
+// admin is a no-op, so only enabled ones keep the system reachable.
+func (s *Store) CountActiveAdmins() int {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0`).Scan(&n)
 	return n
 }
 
@@ -178,8 +194,20 @@ func (s *Store) ListUsers() ([]User, error) {
 }
 
 func (s *Store) UpdatePassword(id int64, hash string) error {
-	_, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, hash, id)
-	return err
+	// A password change revokes every existing session, so a stolen refresh
+	// token cannot outlive the reset that was meant to revoke it.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, hash, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SetDisabled(id int64, disabled bool) error {
@@ -191,12 +219,121 @@ func (s *Store) SetDisabled(id int64, disabled bool) error {
 	return err
 }
 
+// DeleteUser removes the user, their sessions, shares and trash rows, and then
+// their on-disk data. Disk removal happens FIRST: if it fails, nothing has been
+// deleted from the DB, so the user still exists, the failure is retryable and
+// the leftover directories remain attributable to a real row. Rows cascade via
+// the schema's ON DELETE CASCADE.
 func (s *Store) DeleteUser(id int64) error {
-	if _, err := s.db.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+	if s.dataDir == "" {
+		return fmt.Errorf("delete user %d: data directory unknown", id)
+	}
+	if err := s.removeUserData(id); err != nil {
+		return fmt.Errorf("delete user %d: %w", id, err)
+	}
+	return s.deleteUserRows(id)
+}
+
+// PurgeUserData removes only the user's on-disk data (personal files and trash)
+// and leaves the DB row alone. Recovery path for a failed DeleteUser.
+func (s *Store) PurgeUserData(id int64) error {
+	if s.dataDir == "" {
+		return fmt.Errorf("purge user %d: data directory unknown", id)
+	}
+	if err := s.removeUserData(id); err != nil {
+		return fmt.Errorf("purge user %d: %w", id, err)
+	}
+	return nil
+}
+
+func (s *Store) deleteUserRows(id int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM users WHERE id = ?`, id)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// dataDirForDB mirrors the layout used by api.New and main: the DB lives at
+// <data>/starstack.db and user spaces at <data>/users/<id>.
+func dataDirForDB(dbPath string) string {
+	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:") {
+		return ""
+	}
+	if p := strings.SplitN(dbPath, "?", 2)[0]; p != "" {
+		dbPath = p
+	}
+	return filepath.Dir(dbPath)
+}
+
+// userDataSubdirs lists the data-root subdirectories that are provably keyed by
+// user ID. Only "trash" qualifies: trash.New lays entries out as
+// trash/<userID>/<unix>/<name> and every row beneath that directory belongs to
+// the user whose ID names it.
+//
+// <data>/users is deliberately absent. api.New mounts it as the single
+// personal-space root shared by every account (scope "me"), so a directory
+// called "<id>" there is ordinary user content, not that user's home; removing
+// it would destroy someone else's files. <data>/files and <data>/shares have no
+// ownership record in this build either, so they are left alone instead of
+// being guessed at.
+var userDataSubdirs = []string{"trash"}
+
+// removeUserData deletes the per-user directories that can be attributed to id.
+// Paths are built from the validated ID only, never from user input, and each
+// result is re-checked for containment. RemoveAll is idempotent: a missing
+// directory is success, which makes a partial failure safe to retry.
+func (s *Store) removeUserData(id int64) error {
+	name, err := userPathSegment(id)
+	if err != nil {
+		return err
+	}
+	root := filepath.Clean(s.dataDir)
+	for _, sub := range userDataSubdirs {
+		dir := filepath.Join(root, sub, name)
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("user path escapes data root")
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			// Log and abort: stopping here leaves the DB row intact so a retry
+			// (or PurgeUserData) can finish the job.
+			slog.Error("user data removal failed", "user_id", id, "path", dir, "err", err)
+			return fmt.Errorf("remove %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// userPathSegment validates id and renders it as a single directory name. It
+// rejects anything that could be read as more than one path component on
+// either platform, so a caller can never widen the deletion beyond one user.
+func userPathSegment(id int64) (string, error) {
+	if id <= 0 {
+		return "", fmt.Errorf("invalid user id %d", id)
+	}
+	// Paths are built from the validated ID only, never from usernames or
+	// request data, but the segment is re-validated so the invariant is local.
+	return safeSegment(strconv.FormatInt(id, 10))
+}
+
+// safeSegment accepts a value only if it is exactly one relative path
+// component: non-empty, not a traversal, not absolute, and free of both
+// separator styles plus the Windows drive/stream separator and NUL.
+func safeSegment(name string) (string, error) {
+	if name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\:`+"\x00") ||
+		filepath.IsAbs(name) || path.IsAbs(name) {
+		return "", fmt.Errorf("invalid path segment %q", name)
+	}
+	return name, nil
 }
 
 // ---- sessions (refresh tokens) ----
@@ -442,6 +579,13 @@ func (s *Store) GetTrash(userID, id int64) (*TrashEntry, error) {
 
 func (s *Store) DeleteTrashRow(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM trash WHERE id = ?`, id)
+	return err
+}
+
+// SetTrashSize persists a lazily computed entry size so the tree is only walked
+// once (see trash.ListContext).
+func (s *Store) SetTrashSize(id, size int64) error {
+	_, err := s.db.Exec(`UPDATE trash SET size = ? WHERE id = ?`, size, id)
 	return err
 }
 

@@ -4,6 +4,7 @@
 package trash
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,20 +33,36 @@ func New(st *store.Store, dataDir string) (*Service, error) {
 }
 
 // Trash moves a virtual path (resolved via mgr) into the acting user's trash.
-// It records a row so the item can be restored later.
+// It records a row so the item can be restored later. Cancellation is available
+// through TrashContext; this wrapper keeps the old call sites working.
 func (s *Service) Trash(userID int64, mgr *fsops.Manager, scope, virtual string) error {
+	return s.TrashContext(context.Background(), userID, mgr, scope, virtual)
+}
+
+// TrashContext is Trash with cancellation: the move (rename, or copy+delete on
+// a cross-device trash) stops as soon as ctx is cancelled, leaving the source
+// untouched and no DB row behind.
+//
+// Size is deliberately NOT computed here. Walking the whole tree before moving
+// made the delete request hang (unbounded on million-file directories) and was
+// not cancellable. Instead the row is stored with Size 0 ("unknown") and List
+// fills it in lazily on first read, caching the result in the DB (see
+// ListContext), so the walk happens at most once per entry and outside the
+// delete path.
+func (s *Service) TrashContext(ctx context.Context, userID int64, mgr *fsops.Manager, scope, virtual string) error {
 	abs, err := mgr.Resolve(virtual)
 	if err != nil {
 		return err
 	}
-	if fi, err := os.Stat(abs); err != nil {
+	if _, err := os.Stat(abs); err != nil {
 		return err
-	} else if !(scope == "me" || scope == "share") {
-		_ = fi
 	}
 	base := filepath.Base(abs)
 	if virtual == "/" || abs == mgr.Root {
 		return fmt.Errorf("%w: cannot trash root", fsops.ErrInvalid)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Layout: trash/<userID>/<unix>/<name>. The unix dir avoids name collisions.
@@ -54,26 +71,47 @@ func (s *Service) Trash(userID int64, mgr *fsops.Manager, scope, virtual string)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	size, err := sizeOf(abs)
-	if err != nil {
-		return err
-	}
 	entry := &store.TrashEntry{
-		OrigPath: virtual, TrashPath: dest, IsDir: isDir(abs), Size: size,
+		OrigPath: scopeVirtual(scope, virtual), TrashPath: dest, IsDir: isDir(abs),
 	}
-
-	// Set a flag so we only insert the DB row after the move succeeds.
-	entry.OrigPath = scopeVirtual(scope, virtual)
-	if err := moveAcross(abs, dest); err != nil {
+	if err := moveAcross(ctx, abs, dest); err != nil {
 		return err
 	}
-	entry.TrashPath = dest
 	return s.store.AddTrash(userID, entry)
 }
 
-// List returns trash entries for a user.
+// List returns trash entries for a user (sizes are filled in lazily).
 func (s *Service) List(userID int64) ([]store.TrashEntry, error) {
-	return s.store.ListTrash(userID)
+	return s.ListContext(context.Background(), userID)
+}
+
+// ListContext returns trash entries for a user, computing and caching the size
+// of entries that were stored without one (TrashContext). A computed size is
+// persisted so later listings are plain DB reads; cancellation stops the walk.
+func (s *Service) ListContext(ctx context.Context, userID int64) ([]store.TrashEntry, error) {
+	entries, err := s.store.ListTrash(userID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		if entries[i].Size != 0 {
+			continue
+		}
+		size, err := sizeOf(ctx, entries[i].TrashPath)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			// Entry vanished or is unreadable: report "unknown" instead of
+			// failing the whole listing.
+			continue
+		}
+		entries[i].Size = size
+		if size > 0 {
+			_ = s.store.SetTrashSize(entries[i].ID, size)
+		}
+	}
+	return entries, nil
 }
 
 // Restore moves an entry back to its original location (if free) and removes
@@ -98,7 +136,7 @@ func (s *Service) Restore(userID, id int64, mgr func(scope string) (*fsops.Manag
 	if _, err := os.Stat(abs); err == nil {
 		return fmt.Errorf("destination already exists")
 	}
-	if err := moveAcross(e.TrashPath, abs); err != nil {
+	if err := moveAcross(context.Background(), e.TrashPath, abs); err != nil {
 		return err
 	}
 	return s.store.DeleteTrashRow(id)
@@ -179,10 +217,14 @@ func isDir(p string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// sizeOf returns the recursive size of a file or directory tree.
-func sizeOf(p string) (int64, error) {
+// sizeOf returns the recursive size of a file or directory tree. It checks ctx
+// for every directory entry so a cancelled request stops walking immediately.
+func sizeOf(ctx context.Context, p string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			return err
 		}
@@ -194,30 +236,48 @@ func sizeOf(p string) (int64, error) {
 		}
 		return nil
 	})
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, cerr
+	}
 	return total, err
 }
 
 // moveAcross renames when possible; on cross-device link it copies then deletes.
-func moveAcross(src, dst string) error {
+func moveAcross(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	} else if !errors.Is(err, syscall.EXDEV) {
 		// Some other failure (e.g. not exist).
 		return err
 	}
-	if err := copyRecursive(src, dst); err != nil {
+	if err := copyRecursive(ctx, src, dst); err != nil {
+		if ctx.Err() != nil {
+			// The copy path is unique (timestamped dir), so cleaning it up
+			// cannot touch pre-existing data.
+			_ = os.RemoveAll(dst)
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(dst)
 		return err
 	}
 	return os.RemoveAll(src)
 }
 
-func copyRecursive(src, dst string) error {
+func copyRecursive(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fi, err := os.Lstat(src)
 	if err != nil {
 		return err
 	}
 	if !fi.IsDir() {
-		return copyFile(src, dst)
+		return copyFile(ctx, src, dst)
 	}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
@@ -227,14 +287,17 @@ func copyRecursive(src, dst string) error {
 		return err
 	}
 	for _, e := range entries {
-		if err := copyRecursive(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := copyRecursive(ctx, filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func copyFile(src, dst string) error {
+func copyFile(ctx context.Context, src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -244,7 +307,29 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	_, cerr := io.Copy(out, in)
+	// Chunked copy (instead of io.Copy) so large files stay cancellable.
+	buf := make([]byte, 256*1024)
+	var cerr error
+	for {
+		if err := ctx.Err(); err != nil {
+			cerr = err
+			break
+		}
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				cerr = werr
+				break
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			cerr = rerr
+			break
+		}
+	}
 	cerr2 := out.Close()
 	if cerr != nil {
 		return cerr

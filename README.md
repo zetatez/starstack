@@ -17,7 +17,7 @@
   过期/次数上限/禁下载；随机 token、密码 bcrypt 存储）
 - 管理面板：创建用户、停用/启用、重置密码
 
-> 完整设计见 [docs/DESIGN.md](docs/DESIGN.md)（预览/缓存体系、最小化配置、日志轮转等）。
+> [docs/DESIGN.md](docs/DESIGN.md) 是**目标设计**，其中部分能力尚未实现；当前实现状态以该文档开头的「实现状态：规划 vs 已实现」表为准（缩略图、分享、回收站等已实现；HLS、LibreOffice 预览、`files` 表、`config.yaml`、日志轮转等仍为规划）。
 
 ## 本地开发
 
@@ -51,7 +51,7 @@ docker compose up -d --build
 挂载说明：`docker-compose.yaml` 中 `SHARE_DIR`（默认 `/data/cloud`）即宿主机目录→共享盘，
 通过 `SHARE_DIR=<本地目录> docker compose up -d` 或修改该卷路径指向任意本地目录。
 
-环境变量（全部可选，见 docs/DESIGN.md §12）：
+环境变量（全部可选，见 docs/DESIGN.md §12.0「当前实际配置」）：
 
 | 变量         | 默认        | 说明                                     |
 | ------       | ------      | ------                                   |

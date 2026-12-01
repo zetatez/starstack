@@ -34,7 +34,8 @@ RUN --mount=type=cache,target=/root/.npm \
 
 # ---- runtime: nginx serves static frontend and proxies /api to the Go API ----
 FROM nginx:1.27-alpine
-RUN apk add --no-cache ffmpeg ca-certificates tzdata
+# bash: the entrypoint relies on bash (set -o pipefail, wait -n, trap during wait).
+RUN apk add --no-cache bash ffmpeg ca-certificates tzdata
 
 COPY --from=backend /out/starstack /usr/local/bin/starstack
 COPY --from=frontend /web/dist /usr/share/nginx/html
@@ -53,6 +54,11 @@ ENV LISTEN=:8080 \
     SHARE_ROOT=/share
 
 EXPOSE 80
+# The nginx image ships STOPSIGNAL SIGQUIT; Docker must send SIGTERM so the
+# entrypoint's trap forwards it to nginx and the Go API before the grace period
+# ends and the container is SIGKILLed mid-transfer.
+STOPSIGNAL SIGTERM
+
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
   CMD wget -q -O - http://127.0.0.1/api/health || exit 1
 

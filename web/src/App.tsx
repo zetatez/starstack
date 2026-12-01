@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './app.css';
-import { api, setTokens, clearTokens, getAccess, getRefresh, thumbSrc, bumpThumbs, uploadOne,
+import { api, authedFetch, setTokens, clearTokens, getAccess, getRefresh, thumbSrc, bumpThumbs, uploadOne,
   type Entry, type UserInfo, type TrashItem, type Share, type UserRow,
   type SearchHit, type PublicMeta, type PublicEntry } from './api';
 
@@ -31,6 +31,35 @@ const PREVIEW_VIDEO = /\.(mp4|webm|mov|mkv|ogv)$/i;
 const PREVIEW_AUDIO = /\.(mp3|wav|ogg|m4a|flac)$/i;
 const PREVIEW_TEXT = /\.(txt|md|log|json|ya?ml|toml|ini|cfg|csv|xml|html?|js|ts|py|go|rs|jsx|tsx|c|cpp|h|sh|java|rb|php|sql)$/i;
 const PREVIEW_PDF = /\.pdf$/i;
+
+/** Directory listing page size (server caps it at 1000) and client-side cap. */
+const LIST_PAGE_SIZE = 200;
+const LOAD_PAGE_CAP = 2000;
+
+/** Base URL for the REST API; mirrors the client in api.ts. */
+const API_BASE = import.meta.env.VITE_API_BASE ?? '';
+
+/** fetch rejects with a DOMException named "AbortError" when a request is cancelled. */
+function isAbortError(e: unknown): boolean {
+  return (e as { name?: string } | null)?.name === 'AbortError';
+}
+
+/**
+ * Signal-aware JSON GET. The `api.*` helpers do not accept an AbortSignal, so
+ * searches and directory listings go through this thin wrapper: same auth
+ * header, one refresh-and-replay on 401, same error text from the JSON body.
+ */
+async function getJSON<T>(path: string, signal: AbortSignal): Promise<T> {
+  const send = () => authedFetch(`${API_BASE}${path}`, { signal });
+  let res = await send();
+  if (res.status === 401 && (await api.tryRefresh()) && !signal.aborted) res = await send();
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error ?? msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
 
 /** A share link is served at /s/<token>; everything else is the app. */
 function getShareToken(): string | null {
@@ -157,10 +186,45 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
     return () => { ro.disconnect(); el.removeEventListener('scroll', upd); };
   }, [tab]);
 
+  // Directory loads: only the newest request may touch state. Starting one
+  // aborts the previous fetches (every page uses the same signal), and a stale
+  // resolution is dropped by request id.
+  //
+  // The API pages with an opaque next_cursor. We pull pages in order up to
+  // LOAD_PAGE_CAP entries so huge directories cannot flood the client; the
+  // virtualized grid keeps rendering cheap either way.
+  const loadAbort = useRef<AbortController | null>(null);
+  const loadSeq = useRef(0);
   const load = useCallback(async (sc: Scope, dir: string) => {
+    loadAbort.current?.abort();
+    const ctrl = new AbortController();
+    loadAbort.current = ctrl;
+    const seq = ++loadSeq.current;
     setLoading(true); setError('');
-    try { const res = await api.list(sc, dir); setItems(res.entries.map((e) => ({ ...e, full: joinDir(dir, e.name) }))); }
-    catch (ex) { setError((ex as Error).message); } finally { setLoading(false); }
+    try {
+      const entries: Entry[] = [];
+      let cursor = '';
+      for (let page = 0; page < LOAD_PAGE_CAP / LIST_PAGE_SIZE; page++) {
+        const q = `scope=${encodeURIComponent(sc)}&path=${encodeURIComponent(dir)}&limit=${LIST_PAGE_SIZE}` +
+          (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+        const res = await getJSON<{ entries: Entry[]; next_cursor?: string }>(
+          `/api/fs/list?${q}`, ctrl.signal);
+        if (seq !== loadSeq.current || ctrl.signal.aborted) return;
+        for (const e of res.entries) {
+          if (entries.length >= LOAD_PAGE_CAP) break;
+          entries.push(e);
+        }
+        cursor = res.next_cursor ?? '';
+        if (!cursor || entries.length >= LOAD_PAGE_CAP) break;
+      }
+      if (seq !== loadSeq.current || ctrl.signal.aborted) return;
+      setItems(entries.map((e) => ({ ...e, full: joinDir(dir, e.name) })));
+    } catch (ex) {
+      if (isAbortError(ex) || seq !== loadSeq.current) return;
+      setError((ex as Error).message);
+    } finally {
+      if (seq === loadSeq.current && !ctrl.signal.aborted) setLoading(false);
+    }
   }, []);
 
   useEffect(() => { if (tab === 'files') void load(scope, cwd); }, [scope, cwd, tab, load]);
@@ -171,21 +235,54 @@ function Sheet({ user, onLogout }: { user: UserInfo; onLogout: () => void }) {
   }, [uiKey, tab, scope, cwd]);
 
   // Debounced recursive search. Two characters minimum keeps it responsive.
+  // Each keystroke cancels the pending timer and any in-flight request; only
+  // the newest request id is allowed to publish results.
+  const searchAbort = useRef<AbortController | null>(null);
+  const searchSeq = useRef(0);
+  const searchTimer = useRef<number | null>(null);
   useEffect(() => {
+    const seq = ++searchSeq.current;
+    searchAbort.current?.abort();
+    searchAbort.current = null;
+    if (searchTimer.current !== null) { clearTimeout(searchTimer.current); searchTimer.current = null; }
     const query = q.trim();
     if (query.length < 2) {
       setHits([]); setSearching(false); setSearchErr(''); setSearchTrunc(false);
       return;
     }
     setSearching(true); setSearchErr('');
-    const t = setTimeout(() => {
-      api.search(scope, cwd, query)
-        .then((r) => { setHits(r.results); setSearchTrunc(r.truncated); })
-        .catch((e) => setSearchErr((e as Error).message))
-        .finally(() => setSearching(false));
+    searchTimer.current = window.setTimeout(() => {
+      searchTimer.current = null;
+      const ctrl = new AbortController();
+      searchAbort.current = ctrl;
+      getJSON<{ results: SearchHit[]; truncated: boolean }>(
+        `/api/fs/search?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}`,
+        ctrl.signal,
+      )
+        .then((r) => {
+          if (seq !== searchSeq.current || ctrl.signal.aborted) return;
+          setHits(r.results); setSearchTrunc(r.truncated);
+        })
+        .catch((e) => {
+          if (isAbortError(e) || seq !== searchSeq.current) return;
+          setSearchErr((e as Error).message);
+        })
+        .finally(() => {
+          if (seq === searchSeq.current && !ctrl.signal.aborted) setSearching(false);
+        });
     }, 280);
-    return () => clearTimeout(t);
+    return () => {
+      if (searchTimer.current !== null) { clearTimeout(searchTimer.current); searchTimer.current = null; }
+      searchAbort.current?.abort();
+    };
   }, [q, scope, cwd]);
+
+  // Unmount: cancel whatever is still in flight and drop the pending timer.
+  useEffect(() => () => {
+    loadAbort.current?.abort();
+    searchAbort.current?.abort();
+    if (searchTimer.current !== null) { clearTimeout(searchTimer.current); searchTimer.current = null; }
+  }, []);
 
   const go = (dir: string) => { setCwd(dir); setSel(new Set()); setMenu(null); setViewManual(false); setQ(''); };
   const refresh = () => void load(scope, cwd);
